@@ -25,6 +25,10 @@ pub fn render(client: McpClient, bin: &Path) -> anyhow::Result<String> {
                 json!({"mcp": {"servers": {"spool": {"type": "local", "command": [bin, "mcp"]}}}});
             format!("{}\n", serde_json::to_string_pretty(&v)?)
         }
+        McpClient::Antigravity => {
+            let v = json!({"mcpServers": {"spool": {"command": bin, "args": ["mcp"]}}});
+            format!("{}\n", serde_json::to_string_pretty(&v)?)
+        }
         McpClient::Codex => {
             let mut spool = toml::Table::new();
             spool.insert("command".into(), toml::Value::String(bin.into_owned()));
@@ -49,6 +53,7 @@ pub fn placement_hint(client: McpClient) -> &'static str {
         }
         McpClient::Codex => "append to ~/.codex/config.toml",
         McpClient::Omp => "save as .mcp.json in a project directory",
+        McpClient::Antigravity => "merge into ~/.gemini/config/mcp_config.json",
         McpClient::OpenCode => "merge into the OpenCode V2 opencode.json or opencode.jsonc",
     }
 }

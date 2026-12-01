@@ -7,12 +7,62 @@ use std::{
     fs::{self, File},
     io,
     os::unix::ffi::OsStringExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
 pub(crate) mod opencode;
 pub(crate) mod session;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum JsonlLayout {
+    #[default]
+    AnyJsonl,
+    AntigravityBrain,
+}
+
+fn valid_antigravity_id(name: &OsStr) -> Option<&str> {
+    let s = name.to_str()?;
+    (!s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    .then_some(s)
+}
+
+pub(crate) fn antigravity_conversation_id(path: &Path) -> Option<String> {
+    let mut rev = path.components().rev();
+    let (
+        Some(Component::Normal(file)),
+        Some(Component::Normal(logs)),
+        Some(Component::Normal(sg)),
+        Some(Component::Normal(id)),
+    ) = (rev.next(), rev.next(), rev.next(), rev.next())
+    else {
+        return None;
+    };
+    if file == "transcript_full.jsonl" && logs == "logs" && sg == ".system_generated" {
+        valid_antigravity_id(id).map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn antigravity_relative_ok(relative: &Path) -> bool {
+    let mut it = relative.components();
+    matches!(
+        (it.next(), it.next(), it.next(), it.next(), it.next()),
+        (
+            Some(Component::Normal(id)),
+            Some(Component::Normal(sg)),
+            Some(Component::Normal(logs)),
+            Some(Component::Normal(file)),
+            None
+        ) if valid_antigravity_id(id).is_some()
+            && sg == ".system_generated"
+            && logs == "logs"
+            && file == "transcript_full.jsonl"
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct SourceFileInfo {
@@ -83,9 +133,14 @@ struct Root {
 }
 pub struct SourceRoots {
     roots: Vec<Root>,
+    layout: JsonlLayout,
 }
 impl SourceRoots {
     pub fn new(paths: &[PathBuf]) -> io::Result<Self> {
+        Self::with_layout(paths, JsonlLayout::AnyJsonl)
+    }
+
+    pub(crate) fn with_layout(paths: &[PathBuf], layout: JsonlLayout) -> io::Result<Self> {
         let mut roots = Vec::with_capacity(paths.len());
         for path in paths {
             // Configured root symlinks are resolved once; every child is walked by held dirfd.
@@ -121,12 +176,35 @@ impl SourceRoots {
                 filtered.push(root);
             }
         }
-        Ok(Self { roots: filtered })
+        Ok(Self {
+            roots: filtered,
+            layout,
+        })
     }
+
+    fn allow_dir(&self, depth: usize, name: &OsStr) -> bool {
+        match self.layout {
+            JsonlLayout::AnyJsonl => true,
+            JsonlLayout::AntigravityBrain => match depth {
+                0 => valid_antigravity_id(name).is_some(),
+                1 => name == ".system_generated",
+                2 => name == "logs",
+                _ => false,
+            },
+        }
+    }
+
+    fn allow_file(&self, depth: usize, name: &OsStr) -> bool {
+        match self.layout {
+            JsonlLayout::AnyJsonl => Path::new(name).extension() == Some(OsStr::new("jsonl")),
+            JsonlLayout::AntigravityBrain => depth == 3 && name == "transcript_full.jsonl",
+        }
+    }
+
     pub fn scan(&self, cancel: &AtomicBool, max_entries: usize) -> ScanOutcome {
         self.scan_from(cancel, max_entries, None)
     }
-    /// Yields only regular *.jsonl files: every supported transcript format is JSONL; anything else under a root is a session artifact, not a session.
+    /// Yields only regular *.jsonl files (or the canonical transcript_full.jsonl under Antigravity brain roots).
     pub fn scan_from(
         &self,
         cancel: &AtomicBool,
@@ -134,14 +212,16 @@ impl SourceRoots {
         after: Option<&Path>,
     ) -> ScanOutcome {
         let mut out = ScanOutcome::default();
-        let page_limit = max_entries.max(1);
+        let scan = ScanCtx {
+            after,
+            limit: max_entries.max(1),
+            cancel,
+        };
         for root in &self.roots {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if let Err(kind) =
-                self.walk_dir(&root.fd, &root.path, after, page_limit, cancel, &mut out)
-            {
+            if let Err(kind) = self.walk_dir(&root.fd, &root.path, 0, &scan, &mut out) {
                 out.errors.push(ScanError {
                     path: root.path.clone(),
                     kind,
@@ -162,12 +242,11 @@ impl SourceRoots {
         &self,
         fd: &OwnedFd,
         dir: &Path,
-        after: Option<&Path>,
-        limit: usize,
-        cancel: &AtomicBool,
+        depth: usize,
+        scan: &ScanCtx<'_>,
         out: &mut ScanOutcome,
     ) -> Result<(), io::ErrorKind> {
-        if cancel.load(Ordering::Relaxed) {
+        if scan.cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         let mut entries = Vec::new();
@@ -183,7 +262,7 @@ impl SourceRoots {
         }
         entries.sort_unstable();
         for name in entries {
-            if cancel.load(Ordering::Relaxed) {
+            if scan.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
             if name == b"." || name == b".." {
@@ -203,7 +282,10 @@ impl SourceRoots {
             };
             match FileType::from_raw_mode(stat.st_mode) {
                 FileType::Directory
-                    if after.is_none_or(|a| path.as_path() > a || a.starts_with(&path)) =>
+                    if self.allow_dir(depth, &name)
+                        && scan
+                            .after
+                            .is_none_or(|a| path.as_path() > a || a.starts_with(&path)) =>
                 {
                     let child = match openat(
                         fd,
@@ -237,16 +319,16 @@ impl SourceRoots {
                         });
                         continue;
                     }
-                    self.walk_dir(&child, &path, after, limit, cancel, out)?;
-                    if out.truncated || cancel.load(Ordering::Relaxed) {
+                    self.walk_dir(&child, &path, depth + 1, scan, out)?;
+                    if out.truncated || scan.cancel.load(Ordering::Relaxed) {
                         return Ok(());
                     }
                 }
                 FileType::RegularFile
-                    if after.is_none_or(|a| path.as_path() > a)
-                        && Path::new(&name).extension() == Some(OsStr::new("jsonl")) =>
+                    if scan.after.is_none_or(|a| path.as_path() > a)
+                        && self.allow_file(depth, &name) =>
                 {
-                    if out.files.len() == limit {
+                    if out.files.len() == scan.limit {
                         out.truncated = true;
                         return Ok(());
                     }
@@ -275,6 +357,9 @@ impl SourceRoots {
                 .components()
                 .any(|c| !matches!(c, std::path::Component::Normal(_)))
             {
+                return Err(SourceError::OutsideRoot);
+            }
+            if self.layout == JsonlLayout::AntigravityBrain && !antigravity_relative_ok(relative) {
                 return Err(SourceError::OutsideRoot);
             }
             let mut current = File::from(dup_fd(&root.fd)?);
@@ -325,6 +410,85 @@ impl SourceRoots {
         Err(SourceError::OutsideRoot)
     }
 }
+struct ScanCtx<'a> {
+    after: Option<&'a Path>,
+    limit: usize,
+    cancel: &'a AtomicBool,
+}
+
 fn dup_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
     rustix::io::fcntl_dupfd_cloexec(fd, 0).map_err(io::Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_layout_admits_only_canonical_transcript_full() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain = tmp.path().join("brain");
+        let conv = "a1b2c3d4-0000-4000-8000-000000000001";
+        let logs = brain.join(conv).join(".system_generated/logs");
+        fs::create_dir_all(logs.join("chunks/transcript_full")).unwrap();
+        fs::create_dir_all(logs.join("chunks/transcript")).unwrap();
+        fs::create_dir_all(brain.join(conv).join(".system_generated/steps/1")).unwrap();
+        fs::create_dir_all(brain.join(conv).join("scratch")).unwrap();
+        fs::create_dir_all(brain.join("bad dir").join(".system_generated/logs")).unwrap();
+
+        let canonical = logs.join("transcript_full.jsonl");
+        fs::write(&canonical, b"{}\n").unwrap();
+        fs::write(logs.join("transcript.jsonl"), b"{}\n").unwrap();
+        fs::write(logs.join("chunks/transcript_full/00000000.jsonl"), b"{}\n").unwrap();
+        fs::write(logs.join("chunks/transcript/00000000.jsonl"), b"{}\n").unwrap();
+        fs::write(
+            brain
+                .join(conv)
+                .join(".system_generated/steps/1/output.txt"),
+            b"x",
+        )
+        .unwrap();
+        fs::write(brain.join(conv).join("scratch/notes.jsonl"), b"{}\n").unwrap();
+        fs::write(brain.join("stray.jsonl"), b"{}\n").unwrap();
+        fs::write(
+            brain
+                .join("bad dir")
+                .join(".system_generated/logs/transcript_full.jsonl"),
+            b"{}\n",
+        )
+        .unwrap();
+
+        let roots =
+            SourceRoots::with_layout(std::slice::from_ref(&brain), JsonlLayout::AntigravityBrain)
+                .unwrap();
+        let outcome = roots.scan(&AtomicBool::new(false), 100);
+        assert!(outcome.complete);
+        assert!(outcome.errors.is_empty());
+        let expected = fs::canonicalize(&canonical).unwrap();
+        let paths: Vec<_> = outcome.files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(paths, std::slice::from_ref(&expected));
+        assert_eq!(
+            antigravity_conversation_id(&expected).as_deref(),
+            Some(conv)
+        );
+
+        let canon_brain = fs::canonicalize(&brain).unwrap();
+        assert!(matches!(
+            roots.open(
+                &canon_brain
+                    .join(conv)
+                    .join(".system_generated/logs/transcript.jsonl")
+            ),
+            Err(SourceError::OutsideRoot)
+        ));
+        assert!(matches!(
+            roots.open(
+                &canon_brain
+                    .join(conv)
+                    .join(".system_generated/logs/chunks/transcript_full/00000000.jsonl")
+            ),
+            Err(SourceError::OutsideRoot)
+        ));
+        assert!(roots.open(&expected).is_ok());
+    }
 }

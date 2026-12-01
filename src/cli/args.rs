@@ -324,6 +324,7 @@ pub enum McpClient {
     Claude,
     Codex,
     Omp,
+    Antigravity,
     #[value(name = "opencode")]
     OpenCode,
 }

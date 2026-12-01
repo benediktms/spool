@@ -270,6 +270,7 @@ impl IngestEngine {
             HarnessKind::Codex,
             HarnessKind::Claude,
             HarnessKind::Factory,
+            HarnessKind::Antigravity,
         ] {
             h.update(k.as_str().as_bytes());
             h.update(adapter_for(k).parser_version().as_bytes());
@@ -446,7 +447,10 @@ impl IngestEngine {
                  AND NOT (? AND coverage='complete' AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.snapshot_id=sn.id))",
             )
                 .bind(active)
-                .bind(self.sources.kind(&row.source_id) == Some(HarnessKind::Factory))
+                .bind(matches!(
+                    self.sources.kind(&row.source_id),
+                    Some(HarnessKind::Factory | HarnessKind::Antigravity)
+                ))
                 .fetch_optional(&self.index.writer)
                 .await
                 .map_err(IngestError::storage)?;

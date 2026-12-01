@@ -1,8 +1,8 @@
 //! Session-source operations used by discovery and source access.
 
 use super::{
-    ObservationChange, OpenedSource, ScanError, ScanOutcome, SourceError, SourceFileInfo,
-    SourceRoots, compare_observation,
+    JsonlLayout, ObservationChange, OpenedSource, ScanError, ScanOutcome, SourceError,
+    SourceFileInfo, SourceRoots, antigravity_conversation_id, compare_observation,
 };
 use crate::adapters::{AdapterError, HarnessAdapter, ParseOptions, RecordSink};
 use crate::domain::{
@@ -133,11 +133,16 @@ pub(crate) trait SessionSource: Send + Sync {
 
 pub(crate) struct JsonlSessionSource {
     roots: Vec<PathBuf>,
+    layout: JsonlLayout,
 }
 
 impl JsonlSessionSource {
     pub(crate) fn new(roots: Vec<PathBuf>) -> Self {
-        Self { roots }
+        Self::with_layout(roots, JsonlLayout::AnyJsonl)
+    }
+
+    pub(crate) fn with_layout(roots: Vec<PathBuf>, layout: JsonlLayout) -> Self {
+        Self { roots, layout }
     }
 }
 
@@ -148,7 +153,7 @@ impl SessionSource for JsonlSessionSource {
         max_entries: usize,
         after: Option<&Path>,
     ) -> ScanOutcome {
-        match SourceRoots::new(&self.roots) {
+        match SourceRoots::with_layout(&self.roots, self.layout) {
             Ok(roots) => roots.scan_from(cancel, max_entries, after),
             Err(error) => ScanOutcome {
                 complete: false,
@@ -167,7 +172,7 @@ impl SessionSource for JsonlSessionSource {
     }
 
     fn open(&self, path: &Path) -> Result<OpenedSource, SourceError> {
-        SourceRoots::new(&self.roots)?.open(path)
+        SourceRoots::with_layout(&self.roots, self.layout)?.open(path)
     }
 
     fn stream(
@@ -177,8 +182,15 @@ impl SessionSource for JsonlSessionSource {
         options: &ParseOptions,
         sink: &mut dyn RecordSink,
     ) -> Result<ParsedSessionManifest, AdapterError> {
+        let path = source.info.path.clone();
         let mut reader = BufReader::with_capacity(256 << 10, source.file.take(options.observe_len));
-        adapter.parse_snapshot(&mut reader, options, sink)
+        let mut manifest = adapter.parse_snapshot(&mut reader, options, sink)?;
+        if self.layout == JsonlLayout::AntigravityBrain {
+            manifest.native_session_id = antigravity_conversation_id(&path).ok_or_else(|| {
+                AdapterError::Unsupported("invalid Antigravity transcript path".into())
+            })?;
+        }
+        Ok(manifest)
     }
 
     fn resolve(

@@ -235,6 +235,12 @@ impl Default for Config {
                 src("codex", Codex, false, "~/.codex/sessions"),
                 src("claude", Claude, false, "~/.claude/projects"),
                 src("factory", Factory, false, "~/.factory/sessions"),
+                src(
+                    "antigravity",
+                    Antigravity,
+                    false,
+                    "~/.gemini/antigravity-cli/brain",
+                ),
             ],
         }
     }

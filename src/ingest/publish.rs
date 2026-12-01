@@ -125,7 +125,7 @@ pub(crate) async fn publish_guarded(
     let generation: i64 = sess.get("generation");
     let active: Option<&str> = sess.get("active_snapshot_id");
     let excluded = sess.get::<i64, _>("excl") != 0 || sess.get::<i64, _>("tomb") != 0;
-    let factory = sess.get::<&str, _>("kind") == "factory";
+    let experimental_jsonl = matches!(sess.get::<&str, _>("kind"), "factory" | "antigravity");
 
     let snap = sqlx::query("SELECT state, fingerprint, counts_json, coverage, source_revision FROM snapshots WHERE id = ? AND session_id = ? AND kind = 'indexed'")
         .bind(snapshot_id)
@@ -135,7 +135,9 @@ pub(crate) async fn publish_guarded(
 
     let reject = if excluded {
         Some(PublishOutcome::Excluded)
-    } else if generation != expected_generation || (factory && !sess.get::<bool, _>("enabled")) {
+    } else if generation != expected_generation
+        || (experimental_jsonl && !sess.get::<bool, _>("enabled"))
+    {
         Some(PublishOutcome::Superseded)
     } else {
         match &snap {
@@ -181,7 +183,7 @@ pub(crate) async fn publish_guarded(
     let meta: StageMeta = serde_json::from_str(snap.get::<&str, _>("counts_json"))
         .map_err(|_| StageError::Storage("snapshot meta".into()))?;
     let coverage: &str = snap.get("coverage");
-    let empty = factory && plan.is_empty() && coverage == "complete";
+    let empty = experimental_jsonl && plan.is_empty() && coverage == "complete";
     let last_activity = if empty {
         meta.last_activity_at
             .or_else(|| sess.get("last_activity_at"))
