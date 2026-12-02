@@ -1754,4 +1754,84 @@ mod antigravity_discovery {
             Some(spool::projects::resolve(&proj_c_str, None).id())
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn antigravity_excludes_messages_when_summary_marks_session_as_subagent_before_ingest() {
+        for include_subagents in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let root = base.join("ag");
+            let proj = base.join("proj");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&proj).unwrap();
+
+            let conv_id = "a1b2c3d4-0000-4000-8000-000000000040";
+            write_antigravity_transcript(
+                &root,
+                conv_id,
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-09-21T12:00:00Z\",\"content\":\"<USER_REQUEST>\\nsubagent prompt\\n</USER_REQUEST>\"}\n\
+{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-09-21T12:00:01Z\",\"content\":\"subagent reply\"}\n",
+            );
+
+            let root_str = root.to_string_lossy().into_owned();
+            let env = Env::with(move |c| {
+                c.sources.push(SourceConfig {
+                    id: "ag".into(),
+                    kind: HarnessKind::Antigravity,
+                    enabled: true,
+                    roots: vec![root_str],
+                    include_subagents,
+                })
+            })
+            .await;
+
+            let rep = svc(&env).run_auto("ag", flag()).await.unwrap();
+            assert!(rep.complete, "{rep:?}");
+            let row = env.session_by_native(conv_id).await.unwrap();
+            assert_eq!(row.session_kind, "interactive");
+            assert_eq!(row.index_state, "pending");
+
+            write_summary_db(&root, conv_id, "Subagent Title", &proj, "parent-conv", 1).await;
+            env.engine
+                .index_session(
+                    IndexRequest {
+                        session_id: row.id.clone(),
+                        observed_source_revision: None,
+                        fingerprint: None,
+                    },
+                    flag(),
+                )
+                .await
+                .unwrap();
+
+            let (kind, lineage, verified, state, active_snap): (
+                String,
+                Option<String>,
+                i64,
+                String,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT session_kind, lineage_native_id, lineage_verified, index_state, active_snapshot_id FROM sessions WHERE id = ?",
+            )
+            .bind(&row.id)
+            .fetch_one(&env.index.reader)
+            .await
+            .unwrap();
+            assert_eq!(kind, "subagent");
+            assert_eq!(lineage.as_deref(), Some("parent-conv"));
+            assert_eq!(verified, 1);
+
+            if include_subagents {
+                assert_eq!(state, "indexed");
+                assert!(active_snap.is_some());
+                assert_eq!(env.count("SELECT count(*) FROM messages").await, 2);
+            } else {
+                assert_eq!(state, "empty");
+                assert_eq!(active_snap, None);
+                assert_eq!(env.count("SELECT count(*) FROM messages").await, 0);
+                assert_eq!(env.count("SELECT count(*) FROM blocks").await, 0);
+                assert_eq!(env.count("SELECT count(*) FROM chunks").await, 0);
+            }
+        }
+    }
 }

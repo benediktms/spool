@@ -1060,6 +1060,37 @@ struct Pass<'a> {
     after_parse: Option<AfterParse>,
 }
 
+struct ExcludeMessages<'a>(&'a mut dyn RecordSink);
+
+impl RecordSink for ExcludeMessages<'_> {
+    fn record(&mut self, mut rec: RecordMeta) -> Result<(), SinkError> {
+        if rec.kind == RecordKind::Message {
+            rec.kind = RecordKind::Control;
+        }
+        self.0.record(rec)
+    }
+
+    fn message(&mut self, _: MessageEntry) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    fn tool_call(&mut self, call: ToolCallMeta) -> Result<(), SinkError> {
+        self.0.tool_call(call)
+    }
+
+    fn tool_result(&mut self, result: ToolResultMeta) -> Result<(), SinkError> {
+        self.0.tool_result(result)
+    }
+
+    fn warning(&mut self, w: ParseWarning) -> Result<(), SinkError> {
+        self.0.warning(w)
+    }
+
+    fn cancelled(&self) -> &AtomicBool {
+        self.0.cancelled()
+    }
+}
+
 async fn run(pass: Pass<'_>, opened: crate::source::OpenedSource) -> Result<Staged, StageError> {
     let Pass {
         ctx:
@@ -1084,14 +1115,30 @@ async fn run(pass: Pass<'_>, opened: crate::source::OpenedSource) -> Result<Stag
         include_subagents: sources.include_subagents(&row.source_id),
         blob_roots: sources.blob_roots(&row.source_id),
     };
+    let antigravity_summary = if harness == HarnessKind::Antigravity
+        && let Some(conv_id) = crate::source::antigravity_conversation_id(&info.path)
+    {
+        crate::source::antigravity::lookup_summary_for_transcript(&info.path, &conv_id).await
+    } else {
+        None
+    };
+    let exclude_subagent_messages = !opts.include_subagents
+        && antigravity_summary
+            .as_ref()
+            .is_some_and(|meta| meta.is_subagent);
     let source = sources
         .session_source(&row.source_id)
         .ok_or_else(|| StageError::Source("source is outside enabled roots".into()))?;
     let mut ins = Inserter::new(index, snapshot_id);
     let mut manifest = stream_into(&mut ins, cancel, move |sink| {
-        source
-            .stream(adapter_for(harness), opened, &opts, sink)
-            .map_err(map_adapter)
+        let adapter = adapter_for(harness);
+        if exclude_subagent_messages {
+            let mut filtered = ExcludeMessages(sink);
+            source.stream(adapter, opened, &opts, &mut filtered)
+        } else {
+            source.stream(adapter, opened, &opts, sink)
+        }
+        .map_err(map_adapter)
     })
     .await?;
     if manifest.coverage == Coverage::Unsupported {
@@ -1107,14 +1154,13 @@ async fn run(pass: Pass<'_>, opened: crate::source::OpenedSource) -> Result<Stag
             harness.as_str()
         )));
     }
-    if harness == HarnessKind::Antigravity
-        && let Some(meta) = crate::source::antigravity::lookup_summary_for_transcript(
-            &info.path,
-            &manifest.native_session_id,
-        )
-        .await
-    {
-        crate::source::antigravity::apply_summary(&mut manifest, &meta);
+    if exclude_subagent_messages {
+        manifest.counts.messages = 0;
+        manifest.counts.blocks_retained = 0;
+        manifest.counts.ambiguous_origin_blocks = 0;
+    }
+    if let Some(meta) = antigravity_summary.as_ref() {
+        crate::source::antigravity::apply_summary(&mut manifest, meta);
     }
 
     if let Some(h) = &after_parse {
