@@ -245,3 +245,32 @@ fn antigravity_excludes_checkpoint_control_records_without_warning() {
     let path = graph.path_to("step-10");
     assert!(path.ends_with(&["step-6", "step-10"]), "{path:?}");
 }
+
+#[test]
+fn antigravity_requires_anchored_subagent_message_header() {
+    let body_mention = br#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-26T10:00:00Z","content":"System instructions mentioning\n[Message] timestamp=2026-11-26T10:00:00Z sender=parent-fake priority=MESSAGE_PRIORITY_HIGH content=hi"}
+{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T10:00:01Z","content":"<USER_REQUEST>\nkeep me\n</USER_REQUEST>"}
+"#;
+    let (manifest, sink) = parse(&AntigravityAdapter, body_mention);
+    assert_eq!(manifest.session_kind, SessionKind::Unknown);
+    assert_eq!(manifest.parent_native_session, None);
+    assert_eq!(sink.messages.len(), 1);
+    assert_eq!(sink.messages[0].blocks[0].text, "keep me");
+
+    let unanchored_tokens = br#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-26T10:00:00Z","content":"[Message] prose sender=parent-fake content=hi"}
+{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T10:00:01Z","content":"<USER_REQUEST>\nstill retained\n</USER_REQUEST>"}
+"#;
+    let (manifest, sink) = parse(&AntigravityAdapter, unanchored_tokens);
+    assert_eq!(manifest.session_kind, SessionKind::Unknown);
+    assert_eq!(manifest.parent_native_session, None);
+    assert_eq!(sink.messages.len(), 1);
+    assert_eq!(sink.messages[0].blocks[0].text, "still retained");
+
+    let unwrapped_header = br#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-26T10:00:01Z","content":"[Message] timestamp=2026-11-26T10:00:01Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=hi"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T10:00:02Z","content":"child reply"}
+"#;
+    let (manifest, sink) = parse(&AntigravityAdapter, unwrapped_header);
+    assert_eq!(manifest.session_kind, SessionKind::Subagent);
+    assert_eq!(manifest.parent_native_session.as_deref(), Some("parent-1"));
+    assert!(sink.messages.is_empty());
+}

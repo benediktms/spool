@@ -85,15 +85,68 @@ fn extract_user_text(raw: &str) -> Option<(String, BlockOrigin)> {
     (!raw.is_empty()).then(|| (raw.to_owned(), BlockOrigin::Unknown))
 }
 
+fn strip_system_message_envelope(content: &str) -> &str {
+    if let Some(rest) = content
+        .strip_prefix("<SYSTEM_MESSAGE>\r\n")
+        .or_else(|| content.strip_prefix("<SYSTEM_MESSAGE>\n"))
+    {
+        return rest;
+    }
+    if content.starts_with("The following is a <SYSTEM_MESSAGE>")
+        && let Some((preamble, rest)) = content
+            .split_once("\r\n\r\n<SYSTEM_MESSAGE>\r\n")
+            .or_else(|| content.split_once("\n\n<SYSTEM_MESSAGE>\n"))
+        && !preamble.contains('\n')
+    {
+        return rest;
+    }
+    content
+}
+
 fn extract_subagent_parent(content: &str) -> Option<String> {
-    let (_, after_msg) = content.split_once("[Message] ")?;
-    let (_, after_sender) = after_msg.split_once("sender=")?;
-    let sender = after_sender.split_whitespace().next()?;
-    (!sender.is_empty()
-        && sender
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-    .then(|| sender.to_owned())
+    let header_line = strip_system_message_envelope(content).lines().next()?;
+    let fields = header_line.strip_prefix("[Message] ")?;
+    let mut timestamp_ok = false;
+    let mut sender: Option<&str> = None;
+    let mut has_content = false;
+    for token in fields.split(' ') {
+        if token.is_empty() {
+            return None;
+        }
+        if let Some(ts) = token.strip_prefix("timestamp=") {
+            if timestamp_ok || parse_timestamp_ms(ts).is_none() {
+                return None;
+            }
+            timestamp_ok = true;
+        } else if let Some(id) = token.strip_prefix("sender=") {
+            if sender.is_some()
+                || id.is_empty()
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return None;
+            }
+            sender = Some(id);
+        } else if let Some(priority) = token.strip_prefix("priority=") {
+            if priority.is_empty()
+                || !priority
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+        } else if token.starts_with("content=") {
+            has_content = true;
+            break;
+        } else {
+            return None;
+        }
+    }
+    (timestamp_ok && has_content)
+        .then_some(sender)
+        .flatten()
+        .map(str::to_owned)
 }
 
 fn project_line(line: &Line) -> Projection {

@@ -92,6 +92,48 @@ pub(crate) struct PublishExpectation<'a> {
     pub follow_up: bool,
 }
 
+async fn resolve_antigravity_project(
+    index: &Index,
+    session_id: &str,
+    snapshot_id: &str,
+) -> Result<Option<(String, crate::projects::ProjectKey)>, StageError> {
+    let row = sqlx::query(
+        "SELECT src.kind, s.cwd, s.project_id, sn.counts_json \
+         FROM sessions s \
+         JOIN sources src ON src.id = s.source_id \
+         JOIN snapshots sn ON sn.session_id = s.id \
+         WHERE s.id = ? AND sn.id = ? AND sn.kind = 'indexed' AND sn.state = 'staging'",
+    )
+    .bind(session_id)
+    .bind(snapshot_id)
+    .fetch_optional(&index.reader)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if row.get::<&str, _>("kind") != "antigravity" {
+        return Ok(None);
+    }
+    let meta: StageMeta = serde_json::from_str(row.get::<&str, _>("counts_json"))
+        .map_err(|_| StageError::Storage("snapshot meta".into()))?;
+    let Some(cwd) = meta.cwd else {
+        return Ok(None);
+    };
+    let existing_cwd: Option<&str> = row.get("cwd");
+    let existing_project_id: Option<&str> = row.get("project_id");
+    if existing_project_id.is_some() && existing_cwd == Some(cwd.as_str()) {
+        return Ok(None);
+    }
+    let resolve_cwd = cwd.clone();
+    let remote = meta.remote.clone();
+    let project = tokio::task::spawn_blocking(move || {
+        crate::projects::resolve(&resolve_cwd, remote.as_deref())
+    })
+    .await
+    .map_err(|_| StageError::Storage("project resolution failed".into()))?;
+    Ok(Some((cwd, project)))
+}
+
 pub(crate) async fn publish_guarded(
     index: &Index,
     clock: &SharedClock,
@@ -106,6 +148,7 @@ pub(crate) async fn publish_guarded(
         native,
         follow_up,
     } = expected;
+    let resolved_project = resolve_antigravity_project(index, session_id, snapshot_id).await?;
     let now = clock.now_ms();
     let mut tx = index.writer.begin().await?;
 
@@ -125,7 +168,8 @@ pub(crate) async fn publish_guarded(
     let generation: i64 = sess.get("generation");
     let active: Option<&str> = sess.get("active_snapshot_id");
     let excluded = sess.get::<i64, _>("excl") != 0 || sess.get::<i64, _>("tomb") != 0;
-    let experimental_jsonl = matches!(sess.get::<&str, _>("kind"), "factory" | "antigravity");
+    let is_antigravity = sess.get::<&str, _>("kind") == "antigravity";
+    let experimental_jsonl = is_antigravity || sess.get::<&str, _>("kind") == "factory";
 
     let snap = sqlx::query("SELECT state, fingerprint, counts_json, coverage, source_revision FROM snapshots WHERE id = ? AND session_id = ? AND kind = 'indexed'")
         .bind(snapshot_id)
@@ -267,7 +311,7 @@ pub(crate) async fn publish_guarded(
         "UPDATE sessions SET active_snapshot_id=?, generation=?, native_title=?, cwd=?, session_kind=?, lineage_native_id=?, lineage_verified=?, \
          created_at=?, last_activity_at=?, coverage_status=?, index_state=?, index_error=NULL, observed_fingerprint=?, empty_source_revision=?, remote=COALESCE(?, remote), \
          index_attempts=CASE WHEN ? THEN 0 ELSE index_attempts END, defer_until=CASE WHEN ? THEN NULL ELSE defer_until END, \
-         project_id=CASE WHEN cwd IS NOT ? AND project_id IN (SELECT id FROM projects WHERE kind='path') THEN NULL ELSE project_id END WHERE id=?",
+         project_id=CASE WHEN cwd IS NOT ? AND (project_id IN (SELECT id FROM projects WHERE kind='path') OR ?) THEN NULL ELSE project_id END WHERE id=?",
     )
     .bind((!empty).then_some(snapshot_id))
     .bind(new_generation)
@@ -286,9 +330,17 @@ pub(crate) async fn publish_guarded(
     .bind(empty)
     .bind(empty)
     .bind(&meta.cwd)
+    .bind(is_antigravity && meta.cwd.is_some())
     .bind(session_id)
     .execute(&mut *tx)
     .await?;
+    if is_antigravity
+        && let Some((resolved_cwd, project)) = resolved_project.as_ref()
+        && meta.cwd.as_deref() == Some(resolved_cwd.as_str())
+    {
+        crate::storage::catalog::assign_project(&mut tx, session_id, resolved_cwd, project, now)
+            .await?;
+    }
 
     let retired = match active {
         Some(prev) if prev != snapshot_id => {
