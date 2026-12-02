@@ -119,9 +119,10 @@ fn project_line(line: &Line) -> Projection {
             Ok(_) => Projection::Control,
             Err(()) => Projection::UnknownBlock,
         },
-        ("MODEL", "GENERIC") | ("SYSTEM", "SYSTEM_MESSAGE") | ("SYSTEM", "USER_INPUT") => {
-            Projection::Control
-        }
+        ("MODEL", "GENERIC")
+        | ("SYSTEM", "SYSTEM_MESSAGE")
+        | ("SYSTEM", "USER_INPUT")
+        | ("SYSTEM", "CHECKPOINT") => Projection::Control,
         _ => Projection::UnknownRecord,
     }
 }

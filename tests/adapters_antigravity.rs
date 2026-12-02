@@ -208,3 +208,40 @@ fn antigravity_handles_partial_lines_unknown_shapes_duplicates_and_subagents() {
         Err(AdapterError::Unsupported(_))
     ));
 }
+
+#[test]
+fn antigravity_excludes_checkpoint_control_records_without_warning() {
+    let mut bytes = FIXTURE.to_vec();
+    bytes.extend_from_slice(
+        br#"{"step_index":9,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-26T10:00:09Z","input_tokens":120,"cache_read_tokens":80,"output_tokens":15,"content":"checkpointquartz"}
+{"step_index":10,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T10:00:10Z","content":"<USER_REQUEST>\nafter checkpoint\n</USER_REQUEST>"}
+"#,
+    );
+
+    let (manifest, sink) = parse(&AntigravityAdapter, &bytes);
+    assert_eq!(manifest.coverage, Coverage::Complete);
+    assert_eq!(manifest.counts.unknown_records, 0);
+    assert!(sink.warnings.is_empty(), "{:?}", sink.warnings);
+    assert_eq!(
+        sink.records
+            .iter()
+            .find(|r| r.key == "step-9")
+            .map(|r| r.kind),
+        Some(RecordKind::Control)
+    );
+    assert!(
+        !sink
+            .messages
+            .iter()
+            .any(|m| m.blocks.iter().any(|b| b.text.contains("checkpointquartz")))
+    );
+    assert_eq!(
+        sink.messages.last().unwrap().blocks[0].text,
+        "after checkpoint"
+    );
+
+    let (graph, warnings) = SessionGraph::build(&sink.records, &sink.messages);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let path = graph.path_to("step-10");
+    assert!(path.ends_with(&["step-6", "step-10"]), "{path:?}");
+}
