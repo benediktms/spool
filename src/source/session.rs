@@ -182,13 +182,18 @@ impl SessionSource for JsonlSessionSource {
         options: &ParseOptions,
         sink: &mut dyn RecordSink,
     ) -> Result<ParsedSessionManifest, AdapterError> {
-        let path = source.info.path.clone();
+        let antigravity_id = (self.layout == JsonlLayout::AntigravityRoot)
+            .then(|| antigravity_conversation_id(&source.info.path))
+            .map(|id| {
+                id.ok_or_else(|| {
+                    AdapterError::Unsupported("invalid Antigravity transcript path".into())
+                })
+            })
+            .transpose()?;
         let mut reader = BufReader::with_capacity(256 << 10, source.file.take(options.observe_len));
         let mut manifest = adapter.parse_snapshot(&mut reader, options, sink)?;
-        if self.layout == JsonlLayout::AntigravityRoot {
-            manifest.native_session_id = antigravity_conversation_id(&path).ok_or_else(|| {
-                AdapterError::Unsupported("invalid Antigravity transcript path".into())
-            })?;
+        if let Some(id) = antigravity_id {
+            manifest.native_session_id = id;
         }
         Ok(manifest)
     }

@@ -1358,3 +1358,211 @@ mod correlate {
         assert_eq!(remote.as_deref(), Some("github.com/Acme/widgets"));
     }
 }
+
+mod antigravity_discovery {
+    use super::*;
+    use spool::discovery::PROBE_BYTES;
+    use spool::domain::SessionKind;
+    use spool::ingest::engine::IndexRequest;
+    use sqlx::{Connection, Executor, SqliteConnection, sqlite::SqliteConnectOptions};
+
+    fn write_antigravity_transcript(
+        root: &std::path::Path,
+        conv_id: &str,
+        body: &str,
+    ) -> std::path::PathBuf {
+        let logs = root
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript_full.jsonl");
+        std::fs::write(&path, body).unwrap();
+        set_mtime(&path, T0 - DAY);
+        path
+    }
+
+    async fn write_summary_db(
+        root: &std::path::Path,
+        conv_id: &str,
+        title: &str,
+        workspace: &std::path::Path,
+        parent_id: &str,
+        nesting_depth: i64,
+    ) {
+        let mut conn = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(root.join("conversation_summaries.db"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .await
+        .unwrap();
+        let uris = serde_json::to_string(&vec![format!("file://{}", workspace.display())]).unwrap();
+        sqlx::query("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)")
+            .bind(conv_id)
+            .bind(title)
+            .bind(uris)
+            .bind(parent_id)
+            .bind(nesting_depth)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn antigravity_probes_and_indexes_oversized_step_zero_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let ok_id = "a1b2c3d4-0000-4000-8000-000000000010";
+        let bad_id = "a1b2c3d4-0000-4000-8000-000000000011";
+        let big = "x".repeat(PROBE_BYTES as usize + 8192);
+        let ok_body = format!(
+            "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-09-21T12:00:00Z\",\"content\":\"<USER_REQUEST>\\n{big}\\n</USER_REQUEST>\"}}\n\
+{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-09-21T12:00:01Z\",\"content\":\"reply\"}}\n"
+        );
+        let bad_body = format!(
+            "{{\"step_index\":1,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"{big}\"}}\n"
+        );
+        write_antigravity_transcript(&root, ok_id, &ok_body);
+        write_antigravity_transcript(&root, bad_id, &bad_body);
+
+        let root_str = root.to_string_lossy().into_owned();
+        let env = Env::with(move |c| {
+            c.sources.push(SourceConfig {
+                id: "ag".into(),
+                kind: HarnessKind::Antigravity,
+                enabled: true,
+                roots: vec![root_str],
+                include_subagents: true,
+            })
+        })
+        .await;
+
+        let rep = svc(&env).run_auto("ag", flag()).await.unwrap();
+        assert!(rep.complete, "{rep:?}");
+        assert_eq!(rep.probe_failed, 1, "{rep:?}");
+
+        let ok_row = env.session_by_native(ok_id).await.unwrap();
+        assert_eq!(ok_row.native_id, ok_id);
+        assert_eq!(ok_row.session_kind, "interactive");
+        assert_eq!(ok_row.index_state, "pending");
+
+        env.engine
+            .index_session(
+                IndexRequest {
+                    session_id: ok_row.id.clone(),
+                    observed_source_revision: None,
+                    fingerprint: None,
+                },
+                flag(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(env.state_of(ok_id).await, "indexed");
+
+        let (bad_native, bad_state, bad_err): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT s.native_id, s.index_state, s.index_error FROM sessions s JOIN source_files f ON f.session_id = s.id WHERE f.path LIKE '%000000000011%'",
+        )
+        .fetch_one(&env.index.reader)
+        .await
+        .unwrap();
+        assert!(bad_native.starts_with("unprobed:"), "{bad_native}");
+        assert_eq!(bad_state, "unsupported");
+        assert_eq!(bad_err.as_deref(), Some("probe_failed"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn antigravity_keeps_summary_metadata_scoped_to_each_source_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let root_a = base.join("root-a");
+        let root_b = base.join("root-b");
+        let proj_a = base.join("proj-a");
+        let proj_b = base.join("proj-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let conv_id = "a1b2c3d4-0000-4000-8000-000000000020";
+        let transcript = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-09-21T12:00:00Z\",\"content\":\"<USER_REQUEST>\\nhello\\n</USER_REQUEST>\"}\n\
+{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-09-21T12:00:01Z\",\"content\":\"hi\"}\n";
+        let path_a = write_antigravity_transcript(&root_a, conv_id, transcript);
+        let path_b = write_antigravity_transcript(&root_b, conv_id, transcript);
+        write_summary_db(&root_a, conv_id, "Title Alpha", &proj_a, "", 0).await;
+        write_summary_db(&root_b, conv_id, "Title Beta", &proj_b, "parent-root-b", 1).await;
+
+        let roots = vec![
+            root_a.to_string_lossy().into_owned(),
+            root_b.to_string_lossy().into_owned(),
+        ];
+        let env = Env::with(move |c| {
+            c.sources.push(SourceConfig {
+                id: "ag".into(),
+                kind: HarnessKind::Antigravity,
+                enabled: true,
+                roots,
+                include_subagents: true,
+            })
+        })
+        .await;
+
+        let rep = svc(&env).run_auto("ag", flag()).await.unwrap();
+        assert!(rep.complete, "{rep:?}");
+        assert_eq!(rep.probe_failed, 0, "{rep:?}");
+
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT f.path, s.session_kind, s.cwd FROM sessions s JOIN source_files f ON f.session_id = s.id WHERE s.source_id = 'ag' ORDER BY f.path",
+        )
+        .fetch_all(&env.index.reader)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        let proj_a_str = proj_a.to_string_lossy().into_owned();
+        let proj_b_str = proj_b.to_string_lossy().into_owned();
+        for (path, kind, cwd) in rows {
+            if std::path::Path::new(&path).starts_with(&root_a) {
+                assert_eq!(kind, "interactive");
+                assert_eq!(cwd.as_deref(), Some(proj_a_str.as_str()));
+            } else {
+                assert!(std::path::Path::new(&path).starts_with(&root_b), "{path}");
+                assert_eq!(kind, "subagent");
+                assert_eq!(cwd.as_deref(), Some(proj_b_str.as_str()));
+            }
+        }
+
+        let manifests = svc(&env)
+            .probe_headers(
+                HarnessKind::Antigravity,
+                vec![("ag".into(), path_a), ("ag".into(), path_b)],
+            )
+            .await
+            .unwrap();
+        let m_a = manifests[0].as_ref().unwrap();
+        assert_eq!(m_a.native_title.as_deref(), Some("Title Alpha"));
+        assert_eq!(m_a.cwd.as_deref(), Some(proj_a_str.as_str()));
+        assert_eq!(m_a.session_kind, SessionKind::Interactive);
+        assert_eq!(m_a.parent_native_session, None);
+        assert!(!m_a.lineage_verified);
+
+        let m_b = manifests[1].as_ref().unwrap();
+        assert_eq!(m_b.native_title.as_deref(), Some("Title Beta"));
+        assert_eq!(m_b.cwd.as_deref(), Some(proj_b_str.as_str()));
+        assert_eq!(m_b.session_kind, SessionKind::Subagent);
+        assert_eq!(m_b.parent_native_session.as_deref(), Some("parent-root-b"));
+        assert!(m_b.lineage_verified);
+    }
+}

@@ -13,6 +13,7 @@ use crate::source::SourceFileInfo;
 use crate::sources::SourceRegistry;
 use crate::storage::catalog::{self, KnownFile, NewSession};
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,6 +26,40 @@ struct Probe {
     activity: Option<i64>,
 }
 
+fn first_record_probe_len(
+    file: &std::fs::File,
+    source_len: u64,
+    max_record: u64,
+    cancel: &AtomicBool,
+) -> Option<u64> {
+    if source_len <= PROBE_BYTES || max_record <= PROBE_BYTES {
+        return Some(PROBE_BYTES);
+    }
+    let cap = source_len.min(max_record);
+    let mut buf = [0u8; 8192];
+    let mut offset = 0u64;
+    while offset < cap {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let to_read = usize::try_from(cap - offset)
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        match file.read_at(&mut buf[..to_read], offset) {
+            Ok(0) => return None,
+            Ok(n) => {
+                if let Some(pos) = buf[..n].iter().position(|&b| b == b'\n') {
+                    return Some((offset + pos as u64 + 1).max(PROBE_BYTES));
+                }
+                offset += n as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn probe_manifest(
     reg: &SourceRegistry,
     source_id: &str,
@@ -34,14 +69,19 @@ fn probe_manifest(
     cancel: &AtomicBool,
 ) -> Option<(ParsedSessionManifest, u64)> {
     let opened = reg.open(source_id, path).ok()?;
+    let source_len = opened.info.len;
+    let probe_len = if adapter.kind() == HarnessKind::Antigravity {
+        first_record_probe_len(&opened.file, source_len, max_record, cancel)?
+    } else {
+        PROBE_BYTES
+    };
     let opts = ParseOptions {
         max_record_bytes: max_record,
-        max_source_bytes: PROBE_BYTES,
-        observe_len: PROBE_BYTES,
+        max_source_bytes: probe_len,
+        observe_len: probe_len,
         include_subagents: true,
         blob_roots: Vec::new(),
     };
-    let source_len = opened.info.len;
     let mut sink = Discard(cancel);
     let m = reg
         .session_source(source_id)?
@@ -79,9 +119,12 @@ fn fallback_native(path: &std::path::Path) -> String {
     )
 }
 
+type AntigravitySummaryMap =
+    HashMap<(PathBuf, String), crate::source::antigravity::SummaryMetadata>;
+
 async fn load_antigravity_summaries<'a>(
     paths: impl Iterator<Item = &'a Path>,
-) -> HashMap<String, crate::source::antigravity::SummaryMetadata> {
+) -> AntigravitySummaryMap {
     let mut by_root: HashMap<PathBuf, Vec<String>> = HashMap::new();
     for path in paths {
         if let (Some(root), Some(id)) = (
@@ -95,9 +138,23 @@ async fn load_antigravity_summaries<'a>(
     for (root, mut ids) in by_root {
         ids.sort();
         ids.dedup();
-        out.extend(crate::source::antigravity::lookup_summaries(&root, &ids).await);
+        for (id, meta) in crate::source::antigravity::lookup_summaries(&root, &ids).await {
+            out.insert((root.clone(), id), meta);
+        }
     }
     out
+}
+
+fn apply_antigravity_summary(
+    manifest: &mut ParsedSessionManifest,
+    path: &Path,
+    summaries: &AntigravitySummaryMap,
+) {
+    if let Some(root) = crate::source::antigravity_root_from_transcript(path)
+        && let Some(meta) = summaries.get(&(root, manifest.native_session_id.clone()))
+    {
+        crate::source::antigravity::apply_summary(manifest, meta);
+    }
 }
 
 fn path_discriminator(path: &std::path::Path) -> String {
@@ -307,9 +364,7 @@ impl DiscoveryService {
                 .map(|(source_id, path)| {
                     probe_manifest(&reg, &source_id, adapter, &path, max_record, &cancel).map(
                         |(mut m, _)| {
-                            if let Some(meta) = summaries.get(&m.native_session_id) {
-                                crate::source::antigravity::apply_summary(&mut m, meta);
-                            }
+                            apply_antigravity_summary(&mut m, &path, &summaries);
                             m
                         },
                     )
@@ -350,9 +405,7 @@ impl DiscoveryService {
                 let probe = (|| {
                     let (mut m, len) =
                         probe_manifest(&reg, &source_id, adapter, &info.path, max_record, &cancel)?;
-                    if let Some(meta) = summaries.get(&m.native_session_id) {
-                        crate::source::antigravity::apply_summary(&mut m, meta);
-                    }
+                    apply_antigravity_summary(&mut m, &info.path, &summaries);
                     // Native last activity is "reliable" only when the probe saw the whole file.
                     let whole = m.prefix_end >= len;
                     let project = m.cwd.as_ref().map(|cwd| {
@@ -557,7 +610,8 @@ impl DiscoveryService {
             rep.skipped_old += 1;
             return Ok(());
         }
-        let has_native = mv.is_some_and(|m| !m.by_native.is_empty());
+        let has_native =
+            mv.is_some_and(|m| !m.by_native.is_empty()) || st.claimed_natives.contains(&native);
         let disc = if has_native {
             path_discriminator(&f.path)
         } else {
@@ -589,6 +643,7 @@ impl DiscoveryService {
             ctx.now,
         )
         .await?;
+        st.claimed_natives.insert(native);
         if let (Some(cwd), Some(project)) = (cwd.as_deref(), probe.and_then(|p| p.project.as_ref()))
         {
             catalog::assign_project(tx, &sid, cwd, project, ctx.now).await?;

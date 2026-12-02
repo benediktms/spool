@@ -150,6 +150,36 @@ async fn has_required_columns(conn: &mut SqliteConnection) -> bool {
         .all(|col| found.iter().any(|name| name == col))
 }
 
+fn decode_summary_row(row: &sqlx::sqlite::SqliteRow) -> Option<(String, SummaryMetadata)> {
+    if row.try_get::<i64, _>("types_ok").ok()? != 1 {
+        return None;
+    }
+    let id: String = row.try_get("conversation_id").ok()?;
+    let raw_title: String = row.try_get("title").ok()?;
+    let raw_uris: String = row.try_get("workspace_uris").ok()?;
+    let raw_parent: String = row.try_get("parent_conversation_id").ok()?;
+    let nesting_depth: i64 = row.try_get("nesting_depth").ok()?;
+
+    let title = {
+        let trimmed = raw_title.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    let parent_conversation_id = {
+        let trimmed = raw_parent.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    let is_subagent = parent_conversation_id.is_some() || nesting_depth > 0;
+    Some((
+        id,
+        SummaryMetadata {
+            title,
+            cwd: parse_workspace_cwd(&raw_uris),
+            parent_conversation_id,
+            is_subagent,
+        },
+    ))
+}
+
 /// Read-only, guarded lookup of `conversation_summaries.db` under an Antigravity root directory.
 /// Any safety, schema, or I/O failure degrades cleanly to an empty map.
 pub(crate) async fn lookup_summaries(
@@ -192,7 +222,12 @@ pub(crate) async fn lookup_summaries(
     let mut out = HashMap::new();
     for chunk in ids.chunks(IN_BATCH) {
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth \
+            "SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth, \
+             (typeof(conversation_id) = 'text' \
+              AND typeof(title) = 'text' \
+              AND typeof(workspace_uris) = 'text' \
+              AND typeof(parent_conversation_id) = 'text' \
+              AND typeof(nesting_depth) = 'integer') AS types_ok \
              FROM conversation_summaries WHERE conversation_id IN (",
         );
         let mut separated = qb.separated(", ");
@@ -206,30 +241,11 @@ pub(crate) async fn lookup_summaries(
             return HashMap::new();
         };
         for row in rows {
-            let id: String = row.get("conversation_id");
-            let raw_title: String = row.get("title");
-            let raw_uris: String = row.get("workspace_uris");
-            let raw_parent: String = row.get("parent_conversation_id");
-            let nesting_depth: i64 = row.get("nesting_depth");
-
-            let title = {
-                let trimmed = raw_title.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            let Some((id, meta)) = decode_summary_row(&row) else {
+                let _ = conn.close().await;
+                return HashMap::new();
             };
-            let parent_conversation_id = {
-                let trimmed = raw_parent.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            };
-            let is_subagent = parent_conversation_id.is_some() || nesting_depth > 0;
-            out.insert(
-                id,
-                SummaryMetadata {
-                    title,
-                    cwd: parse_workspace_cwd(&raw_uris),
-                    parent_conversation_id,
-                    is_subagent,
-                },
-            );
+            out.insert(id, meta);
         }
     }
 
@@ -411,5 +427,59 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_degrades_cleanly_on_null_or_incompatible_column_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (dir_name, id, insert_sql) in [
+            (
+                "null-cols",
+                "null-row",
+                "INSERT INTO conversation_summaries VALUES ('null-row', NULL, NULL, NULL, NULL);",
+            ),
+            (
+                "bad-int",
+                "bad-int",
+                "INSERT INTO conversation_summaries VALUES ('bad-int', 'Title', '[]', '', 'not-an-int');",
+            ),
+            (
+                "bad-blob",
+                "bad-blob",
+                "INSERT INTO conversation_summaries VALUES ('bad-blob', X'FF', '[]', '', 0);",
+            ),
+            (
+                "bad-text",
+                "bad-text",
+                "INSERT INTO conversation_summaries VALUES ('bad-text', 42, '[]', '', 0);",
+            ),
+        ] {
+            let root = tmp.path().join(dir_name);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut conn = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new()
+                    .filename(root.join(DB_NAME))
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title,
+                    workspace_uris,
+                    parent_conversation_id,
+                    nesting_depth
+                );",
+            )
+            .await
+            .unwrap();
+            conn.execute(insert_sql).await.unwrap();
+            conn.close().await.unwrap();
+            assert!(
+                lookup_summaries(&root, &[id.to_owned()]).await.is_empty(),
+                "expected empty map for {dir_name}"
+            );
+        }
     }
 }
