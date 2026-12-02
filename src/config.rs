@@ -239,7 +239,7 @@ impl Default for Config {
                     "antigravity",
                     Antigravity,
                     false,
-                    "~/.gemini/antigravity-cli/brain",
+                    "~/.gemini/antigravity-cli",
                 ),
             ],
         }

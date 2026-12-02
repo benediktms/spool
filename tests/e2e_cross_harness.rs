@@ -12,8 +12,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_spool");
 const FACTORY_FIXTURE: &str = include_str!("../fixtures/factory/session-v2.jsonl");
 const FACTORY_PATH: &str = "factory/project/5ffdaa21-fac0-4000-8000-000000000001.jsonl";
 const ANTIGRAVITY_FIXTURE: &str = include_str!("../fixtures/antigravity/session-v1.jsonl");
-const ANTIGRAVITY_PATH: &str =
-    "antigravity/a1b2c3d4-0000-4000-8000-000000000001/.system_generated/logs/transcript_full.jsonl";
+const ANTIGRAVITY_PATH: &str = "antigravity/brain/a1b2c3d4-0000-4000-8000-000000000001/.system_generated/logs/transcript_full.jsonl";
 
 struct Env {
     _tmp: tempfile::TempDir,
@@ -183,7 +182,7 @@ fn setup_antigravity(tmp: tempfile::TempDir, transcript: &str) -> Env {
     .unwrap();
     let sub_logs = tmp
         .path()
-        .join("antigravity/a1b2c3d4-0000-4000-8000-000000000002/.system_generated/logs");
+        .join("antigravity/brain/a1b2c3d4-0000-4000-8000-000000000002/.system_generated/logs");
     std::fs::create_dir_all(&sub_logs).unwrap();
     std::fs::write(
         sub_logs.join("transcript_full.jsonl"),
@@ -207,7 +206,7 @@ fn setup_antigravity(tmp: tempfile::TempDir, transcript: &str) -> Env {
     let cfg = std::fs::read_to_string(home.join("config.toml"))
         .unwrap()
         .replace(
-            "~/.gemini/antigravity-cli/brain",
+            "~/.gemini/antigravity-cli",
             tmp.path().join("antigravity").to_str().unwrap(),
         )
         .replace("allow_raw_records = false", "allow_raw_records = true")
@@ -1013,19 +1012,91 @@ async fn antigravity_empty_session_becomes_searchable_and_can_be_emptied_again()
     c.cancel().await.unwrap();
 }
 
+async fn write_antigravity_summary_db(root: &Path, project_dir: &Path) {
+    std::fs::create_dir_all(root).unwrap();
+    let mut conn = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(root.join("conversation_summaries.db"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL,
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0
+        );",
+    )
+    .await
+    .unwrap();
+    let uris = serde_json::to_string(&[format!("file://{}", project_dir.display())]).unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_summaries VALUES
+         ('a1b2c3d4-0000-4000-8000-000000000001', 'Antigravity malachite notes', ?, '', 0),
+         ('a1b2c3d4-0000-4000-8000-000000000002', 'Child task', ?, 'a1b2c3d4-0000-4000-8000-000000000001', 1);",
+    )
+    .bind(&uris)
+    .bind(&uris)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_discovers_searches_and_verifies_append_and_rewrite() {
     use std::io::Write;
 
     let tmp = sandbox();
     let path = tmp.path().join(ANTIGRAVITY_PATH);
+    let project_dir = tmp.path().join("project-mineral");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    write_antigravity_summary_db(&tmp.path().join("antigravity"), &project_dir).await;
     let env = setup_antigravity(tmp, ANTIGRAVITY_FIXTURE);
     index(&env.home);
     let c = mcp(&env.home).await;
 
-    let search = lexical(&c, "malachitevein", "antigravity").await;
+    let (err, search) = call(
+        &c,
+        "search_sessions",
+        json!({
+            "query": "malachitevein",
+            "mode": "lexical",
+            "sources": ["antigravity"],
+            "projects": [project_dir],
+            "session_kinds": ["interactive", "unknown"]
+        }),
+    )
+    .await;
+    assert!(!err, "{search}");
     assert_eq!(search["results"].as_array().unwrap().len(), 1, "{search}");
+    assert_eq!(search["results"][0]["title"], "Antigravity malachite notes");
+    let (err, wrong_project) = call(
+        &c,
+        "search_sessions",
+        json!({
+            "query": "malachitevein",
+            "mode": "lexical",
+            "sources": ["antigravity"],
+            "projects": [path.parent().unwrap()],
+            "session_kinds": ["interactive", "unknown"]
+        }),
+    )
+    .await;
+    assert!(!err, "{wrong_project}");
+    assert_eq!(wrong_project["results"], json!([]));
+
     let original = match_request(&search);
+    let (err, read_head) = call(&c, "read_session", original.clone()).await;
+    assert!(!err, "{read_head}");
+    assert_eq!(
+        read_head["session"]["native_title"],
+        "Antigravity malachite notes"
+    );
     verified_match(
         &c,
         &original,

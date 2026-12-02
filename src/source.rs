@@ -11,6 +11,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+pub(crate) mod antigravity;
 pub(crate) mod opencode;
 pub(crate) mod session;
 
@@ -18,7 +19,7 @@ pub(crate) mod session;
 pub(crate) enum JsonlLayout {
     #[default]
     AnyJsonl,
-    AntigravityBrain,
+    AntigravityRoot,
 }
 
 fn valid_antigravity_id(name: &OsStr) -> Option<&str> {
@@ -36,28 +37,47 @@ pub(crate) fn antigravity_conversation_id(path: &Path) -> Option<String> {
         Some(Component::Normal(logs)),
         Some(Component::Normal(sg)),
         Some(Component::Normal(id)),
-    ) = (rev.next(), rev.next(), rev.next(), rev.next())
+        Some(Component::Normal(brain)),
+    ) = (rev.next(), rev.next(), rev.next(), rev.next(), rev.next())
     else {
         return None;
     };
-    if file == "transcript_full.jsonl" && logs == "logs" && sg == ".system_generated" {
+    if brain == "brain"
+        && file == "transcript_full.jsonl"
+        && logs == "logs"
+        && sg == ".system_generated"
+    {
         valid_antigravity_id(id).map(str::to_owned)
     } else {
         None
     }
 }
 
+pub(crate) fn antigravity_root_from_transcript(path: &Path) -> Option<PathBuf> {
+    antigravity_conversation_id(path)?;
+    path.ancestors().nth(5).map(Path::to_path_buf)
+}
+
 fn antigravity_relative_ok(relative: &Path) -> bool {
     let mut it = relative.components();
     matches!(
-        (it.next(), it.next(), it.next(), it.next(), it.next()),
         (
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next()
+        ),
+        (
+            Some(Component::Normal(brain)),
             Some(Component::Normal(id)),
             Some(Component::Normal(sg)),
             Some(Component::Normal(logs)),
             Some(Component::Normal(file)),
             None
-        ) if valid_antigravity_id(id).is_some()
+        ) if brain == "brain"
+            && valid_antigravity_id(id).is_some()
             && sg == ".system_generated"
             && logs == "logs"
             && file == "transcript_full.jsonl"
@@ -185,10 +205,11 @@ impl SourceRoots {
     fn allow_dir(&self, depth: usize, name: &OsStr) -> bool {
         match self.layout {
             JsonlLayout::AnyJsonl => true,
-            JsonlLayout::AntigravityBrain => match depth {
-                0 => valid_antigravity_id(name).is_some(),
-                1 => name == ".system_generated",
-                2 => name == "logs",
+            JsonlLayout::AntigravityRoot => match depth {
+                0 => name == "brain",
+                1 => valid_antigravity_id(name).is_some(),
+                2 => name == ".system_generated",
+                3 => name == "logs",
                 _ => false,
             },
         }
@@ -197,7 +218,7 @@ impl SourceRoots {
     fn allow_file(&self, depth: usize, name: &OsStr) -> bool {
         match self.layout {
             JsonlLayout::AnyJsonl => Path::new(name).extension() == Some(OsStr::new("jsonl")),
-            JsonlLayout::AntigravityBrain => depth == 3 && name == "transcript_full.jsonl",
+            JsonlLayout::AntigravityRoot => depth == 4 && name == "transcript_full.jsonl",
         }
     }
 
@@ -359,7 +380,7 @@ impl SourceRoots {
             {
                 return Err(SourceError::OutsideRoot);
             }
-            if self.layout == JsonlLayout::AntigravityBrain && !antigravity_relative_ok(relative) {
+            if self.layout == JsonlLayout::AntigravityRoot && !antigravity_relative_ok(relative) {
                 return Err(SourceError::OutsideRoot);
             }
             let mut current = File::from(dup_fd(&root.fd)?);
@@ -427,7 +448,8 @@ mod tests {
     #[test]
     fn antigravity_layout_admits_only_canonical_transcript_full() {
         let tmp = tempfile::tempdir().unwrap();
-        let brain = tmp.path().join("brain");
+        let root = tmp.path().join("antigravity-cli");
+        let brain = root.join("brain");
         let conv = "a1b2c3d4-0000-4000-8000-000000000001";
         let logs = brain.join(conv).join(".system_generated/logs");
         fs::create_dir_all(logs.join("chunks/transcript_full")).unwrap();
@@ -435,6 +457,7 @@ mod tests {
         fs::create_dir_all(brain.join(conv).join(".system_generated/steps/1")).unwrap();
         fs::create_dir_all(brain.join(conv).join("scratch")).unwrap();
         fs::create_dir_all(brain.join("bad dir").join(".system_generated/logs")).unwrap();
+        fs::create_dir_all(root.join("conversations")).unwrap();
 
         let canonical = logs.join("transcript_full.jsonl");
         fs::write(&canonical, b"{}\n").unwrap();
@@ -450,6 +473,8 @@ mod tests {
         .unwrap();
         fs::write(brain.join(conv).join("scratch/notes.jsonl"), b"{}\n").unwrap();
         fs::write(brain.join("stray.jsonl"), b"{}\n").unwrap();
+        fs::write(root.join("history.jsonl"), b"{}\n").unwrap();
+        fs::write(root.join("conversations/foo.jsonl"), b"{}\n").unwrap();
         fs::write(
             brain
                 .join("bad dir")
@@ -459,7 +484,7 @@ mod tests {
         .unwrap();
 
         let roots =
-            SourceRoots::with_layout(std::slice::from_ref(&brain), JsonlLayout::AntigravityBrain)
+            SourceRoots::with_layout(std::slice::from_ref(&root), JsonlLayout::AntigravityRoot)
                 .unwrap();
         let outcome = roots.scan(&AtomicBool::new(false), 100);
         assert!(outcome.complete);
@@ -471,8 +496,13 @@ mod tests {
             antigravity_conversation_id(&expected).as_deref(),
             Some(conv)
         );
+        let canon_root = fs::canonicalize(&root).unwrap();
+        assert_eq!(
+            antigravity_root_from_transcript(&expected).as_deref(),
+            Some(canon_root.as_path())
+        );
 
-        let canon_brain = fs::canonicalize(&brain).unwrap();
+        let canon_brain = canon_root.join("brain");
         assert!(matches!(
             roots.open(
                 &canon_brain
@@ -487,6 +517,10 @@ mod tests {
                     .join(conv)
                     .join(".system_generated/logs/chunks/transcript_full/00000000.jsonl")
             ),
+            Err(SourceError::OutsideRoot)
+        ));
+        assert!(matches!(
+            roots.open(&canon_root.join("history.jsonl")),
             Err(SourceError::OutsideRoot)
         ));
         assert!(roots.open(&expected).is_ok());

@@ -79,6 +79,27 @@ fn fallback_native(path: &std::path::Path) -> String {
     )
 }
 
+async fn load_antigravity_summaries<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+) -> HashMap<String, crate::source::antigravity::SummaryMetadata> {
+    let mut by_root: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for path in paths {
+        if let (Some(root), Some(id)) = (
+            crate::source::antigravity_root_from_transcript(path),
+            crate::source::antigravity_conversation_id(path),
+        ) {
+            by_root.entry(root).or_default().push(id);
+        }
+    }
+    let mut out = HashMap::new();
+    for (root, mut ids) in by_root {
+        ids.sort();
+        ids.dedup();
+        out.extend(crate::source::antigravity::lookup_summaries(&root, &ids).await);
+    }
+    out
+}
+
 fn path_discriminator(path: &std::path::Path) -> String {
     ids::hex(&digest(path.to_string_lossy().as_bytes()))[..12].to_string()
 }
@@ -269,6 +290,11 @@ impl DiscoveryService {
         kind: HarnessKind,
         files: Vec<(String, PathBuf)>,
     ) -> anyhow::Result<Vec<Option<ParsedSessionManifest>>> {
+        let summaries = if kind == HarnessKind::Antigravity {
+            load_antigravity_summaries(files.iter().map(|(_, path)| path.as_path())).await
+        } else {
+            HashMap::new()
+        };
         let reg = self.sources.clone();
         let max_record = self.cfg.ingestion.max_record_bytes;
         let permit = self.cpu.clone().acquire_owned().await?;
@@ -279,8 +305,14 @@ impl DiscoveryService {
             files
                 .into_iter()
                 .map(|(source_id, path)| {
-                    probe_manifest(&reg, &source_id, adapter, &path, max_record, &cancel)
-                        .map(|(m, _)| m)
+                    probe_manifest(&reg, &source_id, adapter, &path, max_record, &cancel).map(
+                        |(mut m, _)| {
+                            if let Some(meta) = summaries.get(&m.native_session_id) {
+                                crate::source::antigravity::apply_summary(&mut m, meta);
+                            }
+                            m
+                        },
+                    )
                 })
                 .collect()
         })
@@ -295,6 +327,11 @@ impl DiscoveryService {
         if files.is_empty() {
             return Ok(Vec::new());
         }
+        let summaries = if ctx.kind == HarnessKind::Antigravity {
+            load_antigravity_summaries(files.iter().map(|f| f.path.as_path())).await
+        } else {
+            HashMap::new()
+        };
         let reg = self.sources.clone();
         let source_id = ctx.source.id.clone();
         let kind = ctx.kind;
@@ -311,8 +348,11 @@ impl DiscoveryService {
                     break;
                 }
                 let probe = (|| {
-                    let (m, len) =
+                    let (mut m, len) =
                         probe_manifest(&reg, &source_id, adapter, &info.path, max_record, &cancel)?;
+                    if let Some(meta) = summaries.get(&m.native_session_id) {
+                        crate::source::antigravity::apply_summary(&mut m, meta);
+                    }
                     // Native last activity is "reliable" only when the probe saw the whole file.
                     let whole = m.prefix_end >= len;
                     let project = m.cwd.as_ref().map(|cwd| {

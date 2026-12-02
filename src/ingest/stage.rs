@@ -1088,7 +1088,7 @@ async fn run(pass: Pass<'_>, opened: crate::source::OpenedSource) -> Result<Stag
         .session_source(&row.source_id)
         .ok_or_else(|| StageError::Source("source is outside enabled roots".into()))?;
     let mut ins = Inserter::new(index, snapshot_id);
-    let manifest = stream_into(&mut ins, cancel, move |sink| {
+    let mut manifest = stream_into(&mut ins, cancel, move |sink| {
         source
             .stream(adapter_for(harness), opened, &opts, sink)
             .map_err(map_adapter)
@@ -1106,6 +1106,15 @@ async fn run(pass: Pass<'_>, opened: crate::source::OpenedSource) -> Result<Stag
             "{} transcript identity differs from the catalog",
             harness.as_str()
         )));
+    }
+    if harness == HarnessKind::Antigravity
+        && let Some(meta) = crate::source::antigravity::lookup_summary_for_transcript(
+            &info.path,
+            &manifest.native_session_id,
+        )
+        .await
+    {
+        crate::source::antigravity::apply_summary(&mut manifest, &meta);
     }
 
     if let Some(h) = &after_parse {

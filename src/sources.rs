@@ -144,7 +144,7 @@ impl SourceRegistry {
             }
             HarnessKind::Antigravity => Some(Box::new(JsonlSessionSource::with_layout(
                 entry.roots,
-                JsonlLayout::AntigravityBrain,
+                JsonlLayout::AntigravityRoot,
             ))),
             HarnessKind::OpenCode => None,
         }

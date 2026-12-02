@@ -128,7 +128,7 @@ fn project_line(line: &Line) -> Projection {
 
 impl JsonlHarness for AntigravityAdapter {
     const KIND: HarnessKind = HarnessKind::Antigravity;
-    const PARSER_VERSION: &'static str = "antigravity-transcript-full-v1";
+    const PARSER_VERSION: &'static str = "antigravity-transcript-full-v1+summaries";
     const MALFORMED_DETAIL: &'static str = "invalid complete Antigravity JSONL record";
     const REQUIRE_HEADER: bool = true;
     type Parser = ParseState;

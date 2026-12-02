@@ -130,5 +130,5 @@ include_subagents = false
 id = "antigravity"
 kind = "antigravity"
 enabled = false
-roots = ["~/.gemini/antigravity-cli/brain"]
+roots = ["~/.gemini/antigravity-cli"]
 include_subagents = false
