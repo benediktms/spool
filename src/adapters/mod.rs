@@ -5,6 +5,7 @@ use crate::domain::*;
 use std::io::{Read, Seek};
 use std::sync::atomic::AtomicBool;
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod factory;
@@ -124,6 +125,7 @@ pub fn adapter_for(kind: HarnessKind) -> &'static dyn HarnessAdapter {
         HarnessKind::Codex => &codex::CodexAdapter,
         HarnessKind::Claude => &claude::ClaudeAdapter,
         HarnessKind::Factory => &factory::FactoryAdapter,
+        HarnessKind::Antigravity => &antigravity::AntigravityAdapter,
         HarnessKind::OpenCode => &UnsupportedOpenCode,
     }
 }

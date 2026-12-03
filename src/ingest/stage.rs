@@ -139,6 +139,11 @@ fn record_kind_str(k: RecordKind) -> &'static str {
 pub(crate) struct SessionRow {
     pub source_id: String,
     pub native_id: String,
+    pub native_title: Option<String>,
+    pub cwd: Option<String>,
+    pub session_kind: String,
+    pub lineage_native_id: Option<String>,
+    pub lineage_verified: bool,
     pub generation: i64,
     pub active_snapshot_id: Option<String>,
     pub index_state: String,
@@ -153,7 +158,8 @@ pub(crate) async fn load_session(
     session_id: &str,
 ) -> Result<Option<SessionRow>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT s.source_id, s.native_id, s.generation, s.active_snapshot_id, s.index_state, s.index_error, \
+        "SELECT s.source_id, s.native_id, s.native_title, s.cwd, s.session_kind, s.lineage_native_id, s.lineage_verified, \
+                s.generation, s.active_snapshot_id, s.index_state, s.index_error, \
                 s.tombstoned_at IS NOT NULL AS tomb, f.path, \
                 (s.excluded = 1 OR EXISTS (SELECT 1 FROM exclusions e WHERE (e.kind='session' AND e.target_id = s.id) \
                                            OR (e.kind='source' AND e.target_id = s.source_id))) AS excl \
@@ -165,6 +171,11 @@ pub(crate) async fn load_session(
     Ok(row.map(|r| SessionRow {
         source_id: r.get("source_id"),
         native_id: r.get("native_id"),
+        native_title: r.get("native_title"),
+        cwd: r.get("cwd"),
+        session_kind: r.get("session_kind"),
+        lineage_native_id: r.get("lineage_native_id"),
+        lineage_verified: r.get::<i64, _>("lineage_verified") != 0,
         generation: r.get("generation"),
         active_snapshot_id: r.get("active_snapshot_id"),
         index_state: r.get("index_state"),
@@ -1060,6 +1071,37 @@ struct Pass<'a> {
     after_parse: Option<AfterParse>,
 }
 
+struct ExcludeMessages<'a>(&'a mut dyn RecordSink);
+
+impl RecordSink for ExcludeMessages<'_> {
+    fn record(&mut self, mut rec: RecordMeta) -> Result<(), SinkError> {
+        if rec.kind == RecordKind::Message {
+            rec.kind = RecordKind::Control;
+        }
+        self.0.record(rec)
+    }
+
+    fn message(&mut self, _: MessageEntry) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    fn tool_call(&mut self, call: ToolCallMeta) -> Result<(), SinkError> {
+        self.0.tool_call(call)
+    }
+
+    fn tool_result(&mut self, result: ToolResultMeta) -> Result<(), SinkError> {
+        self.0.tool_result(result)
+    }
+
+    fn warning(&mut self, w: ParseWarning) -> Result<(), SinkError> {
+        self.0.warning(w)
+    }
+
+    fn cancelled(&self) -> &AtomicBool {
+        self.0.cancelled()
+    }
+}
+
 async fn run(pass: Pass<'_>, opened: crate::source::OpenedSource) -> Result<Staged, StageError> {
     let Pass {
         ctx:
@@ -1084,14 +1126,30 @@ async fn run(pass: Pass<'_>, opened: crate::source::OpenedSource) -> Result<Stag
         include_subagents: sources.include_subagents(&row.source_id),
         blob_roots: sources.blob_roots(&row.source_id),
     };
+    let antigravity_summary = if harness == HarnessKind::Antigravity
+        && let Some(conv_id) = crate::source::antigravity_conversation_id(&info.path)
+    {
+        crate::source::antigravity::lookup_summary_for_transcript(&info.path, &conv_id).await
+    } else {
+        None
+    };
+    let exclude_subagent_messages = !opts.include_subagents
+        && antigravity_summary
+            .as_ref()
+            .is_some_and(|meta| meta.is_subagent);
     let source = sources
         .session_source(&row.source_id)
         .ok_or_else(|| StageError::Source("source is outside enabled roots".into()))?;
     let mut ins = Inserter::new(index, snapshot_id);
-    let manifest = stream_into(&mut ins, cancel, move |sink| {
-        source
-            .stream(adapter_for(harness), opened, &opts, sink)
-            .map_err(map_adapter)
+    let mut manifest = stream_into(&mut ins, cancel, move |sink| {
+        let adapter = adapter_for(harness);
+        if exclude_subagent_messages {
+            let mut filtered = ExcludeMessages(sink);
+            source.stream(adapter, opened, &opts, &mut filtered)
+        } else {
+            source.stream(adapter, opened, &opts, sink)
+        }
+        .map_err(map_adapter)
     })
     .await?;
     if manifest.coverage == Coverage::Unsupported {
@@ -1099,10 +1157,21 @@ async fn run(pass: Pass<'_>, opened: crate::source::OpenedSource) -> Result<Stag
             "source schema version is not supported".into(),
         ));
     }
-    if harness == HarnessKind::Factory && manifest.native_session_id != row.native_id {
-        return Err(StageError::Unsupported(
-            "Factory transcript identity differs from the catalog".into(),
-        ));
+    if matches!(harness, HarnessKind::Factory | HarnessKind::Antigravity)
+        && manifest.native_session_id != row.native_id
+    {
+        return Err(StageError::Unsupported(format!(
+            "{} transcript identity differs from the catalog",
+            harness.as_str()
+        )));
+    }
+    if exclude_subagent_messages {
+        manifest.counts.messages = 0;
+        manifest.counts.blocks_retained = 0;
+        manifest.counts.ambiguous_origin_blocks = 0;
+    }
+    if let Some(meta) = antigravity_summary.as_ref() {
+        crate::source::antigravity::apply_summary(&mut manifest, meta);
     }
 
     if let Some(h) = &after_parse {

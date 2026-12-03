@@ -22,6 +22,7 @@ pub enum HarnessKind {
     Codex,
     Claude,
     Factory,
+    Antigravity,
     #[serde(rename = "opencode")]
     OpenCode,
 }
@@ -33,6 +34,7 @@ impl HarnessKind {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Factory => "factory",
+            Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
         }
     }

@@ -198,6 +198,7 @@ impl DiscoveryService {
             budget,
             stopped: false,
             cursor: None,
+            claimed_natives: HashSet::new(),
         };
         let mut any_errors = false;
         let mut completed = false;
@@ -413,6 +414,7 @@ struct PageState {
     budget: usize,
     stopped: bool,
     cursor: Option<PathBuf>,
+    claimed_natives: HashSet<String>,
 }
 
 impl PageState {
