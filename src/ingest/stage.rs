@@ -139,6 +139,11 @@ fn record_kind_str(k: RecordKind) -> &'static str {
 pub(crate) struct SessionRow {
     pub source_id: String,
     pub native_id: String,
+    pub native_title: Option<String>,
+    pub cwd: Option<String>,
+    pub session_kind: String,
+    pub lineage_native_id: Option<String>,
+    pub lineage_verified: bool,
     pub generation: i64,
     pub active_snapshot_id: Option<String>,
     pub index_state: String,
@@ -153,7 +158,8 @@ pub(crate) async fn load_session(
     session_id: &str,
 ) -> Result<Option<SessionRow>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT s.source_id, s.native_id, s.generation, s.active_snapshot_id, s.index_state, s.index_error, \
+        "SELECT s.source_id, s.native_id, s.native_title, s.cwd, s.session_kind, s.lineage_native_id, s.lineage_verified, \
+                s.generation, s.active_snapshot_id, s.index_state, s.index_error, \
                 s.tombstoned_at IS NOT NULL AS tomb, f.path, \
                 (s.excluded = 1 OR EXISTS (SELECT 1 FROM exclusions e WHERE (e.kind='session' AND e.target_id = s.id) \
                                            OR (e.kind='source' AND e.target_id = s.source_id))) AS excl \
@@ -165,6 +171,11 @@ pub(crate) async fn load_session(
     Ok(row.map(|r| SessionRow {
         source_id: r.get("source_id"),
         native_id: r.get("native_id"),
+        native_title: r.get("native_title"),
+        cwd: r.get("cwd"),
+        session_kind: r.get("session_kind"),
+        lineage_native_id: r.get("lineage_native_id"),
+        lineage_verified: r.get::<i64, _>("lineage_verified") != 0,
         generation: r.get("generation"),
         active_snapshot_id: r.get("active_snapshot_id"),
         index_state: r.get("index_state"),

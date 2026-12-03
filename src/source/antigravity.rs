@@ -264,6 +264,28 @@ pub(crate) async fn lookup_summary_for_transcript(
         .remove(conversation_id)
 }
 
+pub(crate) struct StoredSummaryState<'a> {
+    pub(crate) native_title: Option<&'a str>,
+    pub(crate) cwd: Option<&'a str>,
+    pub(crate) session_kind: &'a str,
+    pub(crate) lineage_native_id: Option<&'a str>,
+    pub(crate) lineage_verified: bool,
+}
+
+pub(crate) fn summary_drifted(stored: &StoredSummaryState<'_>, meta: &SummaryMetadata) -> bool {
+    if stored.native_title != meta.title.as_deref() || stored.cwd != meta.cwd.as_deref() {
+        return true;
+    }
+    if meta.is_subagent {
+        stored.session_kind != "subagent"
+            || (meta.parent_conversation_id.is_some()
+                && (stored.lineage_native_id != meta.parent_conversation_id.as_deref()
+                    || !stored.lineage_verified))
+    } else {
+        stored.lineage_verified
+    }
+}
+
 pub(crate) fn apply_summary(manifest: &mut ParsedSessionManifest, meta: &SummaryMetadata) {
     if let Some(title) = &meta.title {
         manifest.native_title = Some(title.clone());

@@ -487,6 +487,10 @@ pub struct KnownFile {
     pub excluded: bool,
     pub session_kind: String,
     pub native_id: String,
+    pub native_title: Option<String>,
+    pub cwd: Option<String>,
+    pub lineage_native_id: Option<String>,
+    pub lineage_verified: bool,
 }
 
 fn known(r: &sqlx::sqlite::SqliteRow) -> KnownFile {
@@ -505,11 +509,15 @@ fn known(r: &sqlx::sqlite::SqliteRow) -> KnownFile {
         excluded: r.get::<i64, _>("excluded") != 0,
         session_kind: r.get("session_kind"),
         native_id: r.get("native_id"),
+        native_title: r.get("native_title"),
+        cwd: r.get("cwd"),
+        lineage_native_id: r.get("lineage_native_id"),
+        lineage_verified: r.get::<i64, _>("lineage_verified") != 0,
     }
 }
 
 const KNOWN_SELECT: &str = "SELECT f.session_id, f.path, f.dev, f.ino, f.size, f.mtime_ms, f.exists_status, s.eligibility, s.index_state, \
-    s.active_snapshot_id, s.empty_source_revision, s.excluded, s.session_kind, s.native_id FROM source_files f JOIN sessions s ON s.id = f.session_id";
+    s.active_snapshot_id, s.empty_source_revision, s.excluded, s.session_kind, s.native_id, s.native_title, s.cwd, s.lineage_native_id, s.lineage_verified FROM source_files f JOIN sessions s ON s.id = f.session_id";
 
 /// Known files of `source_id` among `paths` (one query per scan page).
 pub async fn known_by_paths(

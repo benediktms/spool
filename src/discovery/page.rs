@@ -112,7 +112,12 @@ impl RecordSink for Discard<'_> {
     }
 }
 
-fn fallback_native(path: &std::path::Path) -> String {
+fn fallback_native(kind: HarnessKind, path: &std::path::Path) -> String {
+    if kind == HarnessKind::Antigravity
+        && let Some(id) = crate::source::antigravity_conversation_id(path)
+    {
+        return id;
+    }
     format!(
         "unprobed:{}",
         &ids::hex(&digest(path.to_string_lossy().as_bytes()))[..16]
@@ -143,6 +148,15 @@ async fn load_antigravity_summaries<'a>(
         }
     }
     out
+}
+
+fn antigravity_summary_for_path<'a>(
+    path: &Path,
+    summaries: &'a AntigravitySummaryMap,
+) -> Option<&'a crate::source::antigravity::SummaryMetadata> {
+    let root = crate::source::antigravity_root_from_transcript(path)?;
+    let id = crate::source::antigravity_conversation_id(path)?;
+    summaries.get(&(root, id))
 }
 
 fn apply_antigravity_summary(
@@ -190,6 +204,32 @@ impl DiscoveryService {
         let source_id = ctx.source.id.as_str();
         let known = self.known_files(source_id, files).await?;
         let renamed = self.renamed_paths(source_id, files, &known).await?;
+        let summaries = if ctx.kind == HarnessKind::Antigravity {
+            load_antigravity_summaries(files.iter().map(|f| f.path.as_path())).await
+        } else {
+            HashMap::new()
+        };
+        let summary_drifted: HashSet<String> = if ctx.kind == HarnessKind::Antigravity {
+            known
+                .iter()
+                .filter_map(|(key, k)| {
+                    if !(k.has_snapshot || k.index_state == "empty") {
+                        return None;
+                    }
+                    let meta = antigravity_summary_for_path(Path::new(key), &summaries)?;
+                    let stored = crate::source::antigravity::StoredSummaryState {
+                        native_title: k.native_title.as_deref(),
+                        cwd: k.cwd.as_deref(),
+                        session_kind: &k.session_kind,
+                        lineage_native_id: k.lineage_native_id.as_deref(),
+                        lineage_verified: k.lineage_verified,
+                    };
+                    crate::source::antigravity::summary_drifted(&stored, meta).then(|| key.clone())
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
         // Which unseen files must be opened for identity? Auto skips files older than the cutoff
         // without touching them (an old unseen file is never auto-indexed, so no probe cost).
         let to_probe: Vec<SourceFileInfo> = files
@@ -197,15 +237,16 @@ impl DiscoveryService {
             .filter(|f| ctx.needs_probe(f, &known, &renamed))
             .cloned()
             .collect();
-        let probes = self.probe_blocking(ctx, to_probe).await?;
+        let probes = self.probe_blocking(ctx, to_probe, summaries).await?;
         // Identity/old-path context for each probed file, read before the write transaction.
-        let moves = self.move_info(source_id, &probes).await?;
+        let moves = self.move_info(source_id, ctx.kind, &probes).await?;
         let probes: HashMap<String, Option<Probe>> = probes
             .into_iter()
             .map(|(i, p)| (i.path.to_string_lossy().into_owned(), p))
             .collect();
         Ok(PagePlan {
             known,
+            summary_drifted,
             probes,
             moves,
         })
@@ -256,23 +297,29 @@ impl DiscoveryService {
     async fn move_info(
         &self,
         source_id: &str,
+        kind: HarnessKind,
         probes: &[(SourceFileInfo, Option<Probe>)],
     ) -> anyhow::Result<HashMap<String, MoveInfo>> {
         let mut moves: HashMap<String, MoveInfo> = HashMap::new();
         for (info, probe) in probes {
+            let known_native = probe.as_ref().map(|p| p.native_id.clone()).or_else(|| {
+                (kind == HarnessKind::Antigravity)
+                    .then(|| crate::source::antigravity_conversation_id(&info.path))
+                    .flatten()
+            });
             let mut conn = self.index.reader.acquire().await?;
             // Inode reuse guard: an identity match only counts as a move when the native id agrees.
             let by_ident = catalog::known_by_identity(&mut conn, source_id, info.dev, info.ino)
                 .await?
                 .filter(|k| {
                     k.path != info.path.to_string_lossy()
-                        && match probe {
-                            Some(p) => p.native_id == k.native_id,
+                        && match known_native.as_deref() {
+                            Some(native) => native == k.native_id,
                             None => k.native_id.starts_with("unprobed:"),
                         }
                 });
-            let by_native = match probe {
-                Some(p) => catalog::known_by_native(&mut conn, source_id, &p.native_id).await?,
+            let by_native = match known_native.as_deref() {
+                Some(native) => catalog::known_by_native(&mut conn, source_id, native).await?,
                 None => Vec::new(),
             };
             drop(conn);
@@ -325,7 +372,8 @@ impl DiscoveryService {
             let recent = ctx.is_recent(f);
             if let Some(k) = plan.known.get(&key) {
                 seen.push(key.clone());
-                Self::apply_known(tx, ctx, f, k, st, rep).await?;
+                Self::apply_known(tx, ctx, f, k, plan.summary_drifted.contains(&key), st, rep)
+                    .await?;
             } else if recent {
                 // Brand-new file still being written: skip, and keep the watermark below it.
                 rep.debounced += 1;
@@ -378,15 +426,11 @@ impl DiscoveryService {
         &self,
         ctx: &PageCtx<'_>,
         files: Vec<SourceFileInfo>,
+        summaries: AntigravitySummaryMap,
     ) -> anyhow::Result<Vec<(SourceFileInfo, Option<Probe>)>> {
         if files.is_empty() {
             return Ok(Vec::new());
         }
-        let summaries = if ctx.kind == HarnessKind::Antigravity {
-            load_antigravity_summaries(files.iter().map(|f| f.path.as_path())).await
-        } else {
-            HashMap::new()
-        };
         let reg = self.sources.clone();
         let source_id = ctx.source.id.clone();
         let kind = ctx.kind;
@@ -435,6 +479,7 @@ impl DiscoveryService {
         ctx: &PageCtx<'_>,
         f: &SourceFileInfo,
         k: &KnownFile,
+        summary_drifted: bool,
         st: &mut PageState,
         rep: &mut Report,
     ) -> anyhow::Result<()> {
@@ -450,7 +495,7 @@ impl DiscoveryService {
                 ctx,
                 f,
                 k,
-                unchanged && k.exists_status == "present",
+                unchanged && k.exists_status == "present" && !summary_drifted,
                 st,
                 rep,
             )
@@ -460,7 +505,7 @@ impl DiscoveryService {
         if revived {
             sqlx::query("UPDATE sessions SET source_status = 'present', tombstoned_at = NULL, missing_confirmed_at = NULL WHERE id = ?").bind(&k.session_id).execute(&mut **tx).await?;
         }
-        if unchanged && !revived {
+        if unchanged && !revived && !summary_drifted {
             return Self::apply_explicit_known(tx, ctx, f, k, true, st, rep).await;
         }
         if !unchanged && recent {
@@ -469,8 +514,10 @@ impl DiscoveryService {
             st.floor(f.mtime_ms);
             return Ok(());
         }
-        catalog::upsert_source_file(tx, &k.session_id, f, ctx.now).await?;
-        if !unchanged {
+        if !unchanged || revived {
+            catalog::upsert_source_file(tx, &k.session_id, f, ctx.now).await?;
+        }
+        if !unchanged || summary_drifted {
             rep.changed += 1;
         }
         if k.excluded {
@@ -589,7 +636,7 @@ impl DiscoveryService {
                 false,
             ),
             None => (
-                fallback_native(&f.path),
+                fallback_native(ctx.kind, &f.path),
                 SessionKind::Unknown,
                 None,
                 f.mtime_ms,
@@ -718,6 +765,7 @@ struct MoveInfo {
 
 struct PagePlan {
     known: HashMap<String, KnownFile>,
+    summary_drifted: HashSet<String>,
     probes: HashMap<String, Option<Probe>>,
     moves: HashMap<String, MoveInfo>,
 }
