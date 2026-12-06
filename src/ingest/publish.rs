@@ -330,7 +330,7 @@ pub(crate) async fn publish_guarded(
     .bind(empty)
     .bind(empty)
     .bind(&meta.cwd)
-    .bind(is_antigravity && meta.cwd.is_some())
+    .bind(is_antigravity)
     .bind(session_id)
     .execute(&mut *tx)
     .await?;

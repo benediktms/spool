@@ -1736,6 +1736,41 @@ mod antigravity_discovery {
             Some(spool::projects::resolve(&repo_b_str, None).id())
         );
 
+        {
+            let mut conn = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new().filename(root.join("conversation_summaries.db")),
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE conversation_summaries SET workspace_uris = '[]' WHERE conversation_id = ?",
+            )
+            .bind(conv_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            conn.close().await.unwrap();
+        }
+        env.engine
+            .index_session(
+                IndexRequest {
+                    session_id: row.id.clone(),
+                    observed_source_revision: None,
+                    fingerprint: None,
+                },
+                flag(),
+            )
+            .await
+            .unwrap();
+        let (cwd_cleared, project_cleared): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT cwd, project_id FROM sessions WHERE id = ?")
+                .bind(&row.id)
+                .fetch_one(&env.index.reader)
+                .await
+                .unwrap();
+        assert_eq!(cwd_cleared, None);
+        assert_eq!(project_cleared, None);
+
         let proj_c_str = proj_c.to_string_lossy().into_owned();
         upsert_summary_cwd(&root, conv_id, &proj_c).await;
         {
