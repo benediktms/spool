@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_spool");
 const FACTORY_FIXTURE: &str = include_str!("../fixtures/factory/session-v2.jsonl");
 const FACTORY_PATH: &str = "factory/project/5ffdaa21-fac0-4000-8000-000000000001.jsonl";
+const ANTIGRAVITY_FIXTURE: &str = include_str!("../fixtures/antigravity/session-v1.jsonl");
+const ANTIGRAVITY_PATH: &str = "antigravity/brain/a1b2c3d4-0000-4000-8000-000000000001/.system_generated/logs/transcript_full.jsonl";
 
 struct Env {
     _tmp: tempfile::TempDir,
@@ -139,6 +141,89 @@ fn setup(tmp: tempfile::TempDir, native_db: Option<&Path>, factory: Option<&str>
         }
     }
     std::fs::write(home.join("config.toml"), cfg).unwrap();
+    let daemon = Command::new(BIN)
+        .args(["daemon", "run"])
+        .env("SPOOL_HOME", &home)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let env = Env {
+        _tmp: tmp,
+        home,
+        daemon: Some(daemon),
+    };
+    let t = Instant::now();
+    while !env.home.join("state/spool.sock").exists() {
+        assert!(t.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    wait_control_ready(&env.home);
+    env
+}
+
+fn setup_antigravity(tmp: tempfile::TempDir, transcript: &str) -> Env {
+    let home = tmp.path().join("h");
+    let path = tmp.path().join(ANTIGRAVITY_PATH);
+    let logs = path.parent().unwrap();
+    std::fs::create_dir_all(logs.join("chunks/transcript_full")).unwrap();
+    std::fs::write(&path, transcript).unwrap();
+    std::fs::write(
+        logs.join("transcript.jsonl"),
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"decoytranscript"}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        logs.join("chunks/transcript_full/00000000.jsonl"),
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"decoychunk"}
+"#,
+    )
+    .unwrap();
+    let sub_logs = tmp
+        .path()
+        .join("antigravity/brain/a1b2c3d4-0000-4000-8000-000000000002/.system_generated/logs");
+    std::fs::create_dir_all(&sub_logs).unwrap();
+    std::fs::write(
+        sub_logs.join("transcript_full.jsonl"),
+        include_bytes!("../fixtures/antigravity/subagent-v1.jsonl"),
+    )
+    .unwrap();
+
+    let (ok, out) = cli(
+        &home,
+        &[
+            "init",
+            "--disable-source",
+            "omp",
+            "--hosted-processing",
+            "no",
+            "--enable-source",
+            "antigravity",
+        ],
+    );
+    assert!(ok, "{out}");
+    let cfg = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .replace(
+            "~/.gemini/antigravity-cli",
+            tmp.path().join("antigravity").to_str().unwrap(),
+        )
+        .replace("allow_raw_records = false", "allow_raw_records = true")
+        .replace("interval_seconds = 60", "interval_seconds = 1");
+    let parsed: toml::Table = cfg.parse().unwrap();
+    for src in parsed["sources"].as_array().unwrap() {
+        if src["enabled"].as_bool() == Some(true) {
+            for r in src["roots"].as_array().unwrap() {
+                assert!(
+                    Path::new(r.as_str().unwrap()).starts_with(tmp.path()),
+                    "enabled source root {r} must be inside the temp dir"
+                );
+            }
+        }
+    }
+    std::fs::write(home.join("config.toml"), cfg).unwrap();
+
     let daemon = Command::new(BIN)
         .args(["daemon", "run"])
         .env("SPOOL_HOME", &home)
@@ -813,6 +898,331 @@ async fn factory_droid_discovers_searches_and_verifies_append_and_rewrite() {
     let (err, fresh) = call(&c, "read_session", session).await;
     assert!(!err, "{fresh}");
     assert_eq!(kinds(&drain(&c, fresh).await).len(), 5);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), rewritten);
+    c.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_empty_session_becomes_searchable_and_can_be_emptied_again() {
+    use std::io::Write;
+
+    let tmp = sandbox();
+    let path = tmp.path().join(ANTIGRAVITY_PATH);
+    let header = r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-26T10:00:00Z","content":"init"}"#;
+    let env = setup_antigravity(tmp, &format!("{header}\n"));
+    let c = mcp(&env.home).await;
+    let status = |id: Option<Value>| async {
+        let (err, result) = call(
+            &c,
+            "index_status",
+            match id {
+                Some(id) => json!({"session_id": id}),
+                None => json!({"source": "antigravity"}),
+            },
+        )
+        .await;
+        assert!(!err, "{result}");
+        result
+    };
+    let index_ag = || {
+        let (ok, out) = cli(
+            &env.home,
+            &["index", "--all", "--source", "antigravity", "--wait"],
+        );
+        assert!(ok, "{out}");
+    };
+
+    index_ag();
+    let initial = status(None).await;
+    let session = initial["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] != "subagent")
+        .unwrap();
+    let id = session["session_id"].clone();
+    assert_eq!(session["index_state"], "empty", "{initial}");
+    assert_eq!(session["has_published_snapshot"], false);
+    assert_eq!(
+        initial["sources"][0]["sessions_by_state"],
+        json!({"empty": 1})
+    );
+    let (err, empty_read) = call(&c, "read_session", json!({"session_id": id})).await;
+    assert!(!err, "{empty_read}");
+    assert_eq!(empty_read["items"], json!([]));
+    index_ag();
+    assert_eq!(
+        status(Some(id.clone())).await["session"]["index_state"],
+        "empty"
+    );
+
+    let mut transcript = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(
+        transcript,
+        r#"{{"step_index":1,"source":"MODEL","type":"GENERIC","status":"DONE","content":"toolonly"}}"#
+    )
+    .unwrap();
+    index_ag();
+    assert_eq!(
+        status(Some(id.clone())).await["session"]["index_state"],
+        "empty"
+    );
+
+    writeln!(
+        transcript,
+        r#"{{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T10:00:02Z","content":"<USER_REQUEST>\nPlease catalogue the malachitevein sample.\n</USER_REQUEST>"}}"#
+    )
+    .unwrap();
+    drop(transcript);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if status(Some(id.clone())).await["session"]["index_state"] == "indexed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "discovery never indexed the changed file"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let hit = match_request(&lexical(&c, "malachitevein", "antigravity").await);
+    assert_eq!(hit["session_id"], id);
+    verified_match(
+        &c,
+        &hit,
+        "Please catalogue the malachitevein sample.",
+        Some("step-2"),
+    )
+    .await;
+
+    std::fs::write(&path, format!("{header}\n")).unwrap();
+    index_ag();
+    let settled = status(Some(id)).await;
+    assert_eq!(settled["session"]["index_state"], "empty", "{settled}");
+    assert_eq!(settled["session"]["has_published_snapshot"], false);
+    assert_eq!(
+        lexical(&c, "malachitevein", "antigravity").await["results"],
+        json!([])
+    );
+    let (err, stale) = call(&c, "read_session", hit).await;
+    assert!(err && stale["error"]["code"] == "SOURCE_CHANGED", "{stale}");
+    c.cancel().await.unwrap();
+}
+
+async fn write_antigravity_summary_db(root: &Path, project_dir: &Path) {
+    std::fs::create_dir_all(root).unwrap();
+    let mut conn = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(root.join("conversation_summaries.db"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL,
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0
+        );",
+    )
+    .await
+    .unwrap();
+    let uris = serde_json::to_string(&[format!("file://{}", project_dir.display())]).unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_summaries VALUES
+         ('a1b2c3d4-0000-4000-8000-000000000001', 'Antigravity malachite notes', ?, '', 0),
+         ('a1b2c3d4-0000-4000-8000-000000000002', 'Child task', ?, 'a1b2c3d4-0000-4000-8000-000000000001', 1);",
+    )
+    .bind(&uris)
+    .bind(&uris)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_discovers_searches_and_verifies_append_and_rewrite() {
+    use std::io::Write;
+
+    let tmp = sandbox();
+    let path = tmp.path().join(ANTIGRAVITY_PATH);
+    let project_dir = tmp.path().join("project-mineral");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    write_antigravity_summary_db(&tmp.path().join("antigravity"), &project_dir).await;
+    let env = setup_antigravity(tmp, ANTIGRAVITY_FIXTURE);
+    index(&env.home);
+    let c = mcp(&env.home).await;
+
+    let (err, search) = call(
+        &c,
+        "search_sessions",
+        json!({
+            "query": "malachitevein",
+            "mode": "lexical",
+            "sources": ["antigravity"],
+            "projects": [project_dir],
+            "session_kinds": ["interactive", "unknown"]
+        }),
+    )
+    .await;
+    assert!(!err, "{search}");
+    assert_eq!(search["results"].as_array().unwrap().len(), 1, "{search}");
+    assert_eq!(search["results"][0]["title"], "Antigravity malachite notes");
+    let (err, wrong_project) = call(
+        &c,
+        "search_sessions",
+        json!({
+            "query": "malachitevein",
+            "mode": "lexical",
+            "sources": ["antigravity"],
+            "projects": [path.parent().unwrap()],
+            "session_kinds": ["interactive", "unknown"]
+        }),
+    )
+    .await;
+    assert!(!err, "{wrong_project}");
+    assert_eq!(wrong_project["results"], json!([]));
+
+    let original = match_request(&search);
+    let (err, read_head) = call(&c, "read_session", original.clone()).await;
+    assert!(!err, "{read_head}");
+    assert_eq!(
+        read_head["session"]["native_title"],
+        "Antigravity malachite notes"
+    );
+    verified_match(
+        &c,
+        &original,
+        "Catalogue the malachitevein specimen.",
+        Some("step-0"),
+    )
+    .await;
+
+    let mut excerpt_sel = original["selection"].clone();
+    excerpt_sel["excerpt_target_bytes"] = json!(512);
+    let (err, excerpt) = call(
+        &c,
+        "read_session",
+        json!({"session_id": original["session_id"], "selection": excerpt_sel}),
+    )
+    .await;
+    assert!(!err, "{excerpt}");
+    assert_eq!(excerpt["source_policy"], "require_source");
+    assert!(
+        excerpt["items"]
+            .to_string()
+            .contains("Catalogue the malachitevein specimen."),
+        "{excerpt}"
+    );
+
+    for term in [
+        "injectedobsidian",
+        "thinkinggranite",
+        "argfluorite",
+        "resultcalcite",
+        "errordolomite",
+        "systempyrite",
+        "askquestiongalena",
+        "askanswergypsum",
+        "childgarnet",
+        "decoytranscript",
+        "decoychunk",
+    ] {
+        assert_eq!(
+            lexical(&c, term, "antigravity").await["results"],
+            json!([]),
+            "{term}"
+        );
+    }
+
+    for view in ["with_tools", "raw_records"] {
+        let mut request = original.clone();
+        request["view"] = json!(view);
+        let (err, result) = call(&c, "read_session", request).await;
+        assert!(err, "{result}");
+        assert_eq!(result["error"]["code"], "VIEW_NOT_SUPPORTED");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), ANTIGRAVITY_FIXTURE);
+
+    let mut session = json!({
+        "session_id": original["session_id"],
+        "source_policy": "require_source",
+        "max_items": 1,
+    });
+    let (err, first_page) = call(&c, "read_session", session.clone()).await;
+    assert!(
+        !err && first_page["page"]["next_cursor"].is_string(),
+        "{first_page}"
+    );
+    let append = r#"{"step_index":9,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T10:00:09Z","content":"<USER_REQUEST>\nSave the new lazulitearch specimen too.\n</USER_REQUEST>"}"#;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap(),
+        "{append}"
+    )
+    .unwrap();
+
+    let frozen = drain(&c, first_page).await;
+    assert_eq!(kinds(&frozen).len(), 3);
+    assert!(!frozen["items"].to_string().contains("lazulitearch"));
+    verified_match(
+        &c,
+        &original,
+        "Catalogue the malachitevein specimen.",
+        Some("step-0"),
+    )
+    .await;
+
+    index(&env.home);
+    let appended = match_request(&lexical(&c, "lazulitearch", "antigravity").await);
+    assert_eq!(appended["session_id"], original["session_id"]);
+    verified_match(
+        &c,
+        &appended,
+        "Save the new lazulitearch specimen too.",
+        Some("step-9"),
+    )
+    .await;
+
+    let rewritten = format!(
+        "{}{append}\n",
+        ANTIGRAVITY_FIXTURE.replace("malachitevein", "rhodonitespire")
+    );
+    std::fs::write(&path, &rewritten).unwrap();
+    let mut stale = original;
+    stale["source_policy"] = json!("prefer_source");
+    let (err, result) = call(&c, "read_session", stale).await;
+    assert!(err, "{result}");
+    assert_eq!(result["error"]["code"], "SOURCE_CHANGED", "{result}");
+
+    index(&env.home);
+    assert_eq!(
+        lexical(&c, "malachitevein", "antigravity").await["results"],
+        json!([])
+    );
+    let changed = match_request(&lexical(&c, "rhodonitespire", "antigravity").await);
+    assert_eq!(changed["session_id"], session["session_id"]);
+    verified_match(
+        &c,
+        &changed,
+        "Catalogue the rhodonitespire specimen.",
+        Some("step-0"),
+    )
+    .await;
+
+    session["max_items"] = json!(50);
+    let (err, fresh) = call(&c, "read_session", session).await;
+    assert!(!err, "{fresh}");
+    assert_eq!(kinds(&drain(&c, fresh).await).len(), 4);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), rewritten);
     c.cancel().await.unwrap();
 }

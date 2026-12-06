@@ -176,7 +176,7 @@ src/
   lib.rs
   config.rs
   domain/
-  adapters/{mod,omp,codex,claude,factory}.rs
+  adapters/{mod,omp,codex,claude,factory,antigravity}.rs
   discovery/
   ingest/{extract,chunk,worker,publish}.rs
   embeddings/{provider,openai,budget,cache}.rs
@@ -287,6 +287,16 @@ Factory is an experimental local source, disabled by default, with the suggested
 Settle a complete Factory parse with no searchable chunks as `empty`, without a published index snapshot. Keep the catalog identity and observed revision so discovery can requeue a changed transcript and an unchanged one does not repeatedly enter bulk indexing. Retire any preceding published snapshot under the usual reader lease rules. A partial parse must keep its diagnostics; it is not classified as empty.
 
 Retain only plain text blocks of ordinary user and assistant messages. Exclude explicitly scoped messages, system notices, tool use/results, reasoning, and control payloads. Mark retained user text with unproven authorship as `unknown`. Return only the `conversation` view, with source verification against the original JSONL. Do not fetch missing history or use Factory's settings sidecars, hooks, or cloud API.
+
+### 5.5b Antigravity adapter
+
+Antigravity is an experimental local source, disabled by default, with the suggested root `~/.gemini/antigravity-cli`. Scan and open only canonical `brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` files; ignore truncated `transcript.jsonl` copies, `chunks/` splits, `conversations/*.db`, and auxiliary directories. Derive the native session ID from the validated `<conversation-id>` directory segment.
+
+When a sibling `conversation_summaries.db` exists inside the same allowlisted root and passes owner, symlink, directory-permission, schema, and `(dev, ino)` identity checks, read it in SQLite read-only mode to enrich `native_title` (`title`), `cwd` (first local `file://` URI in `workspace_uris` for project correlation), and verified subagent lineage (`parent_conversation_id` / `nesting_depth`). Missing, unavailable, or mismatched metadata sidecars degrade cleanly to JSONL-only fields without failing ingestion or reads.
+
+Require a complete `step_index = 0` JSONL record and preserve linear ancestry across consecutive steps via `step_index`, rejecting duplicate `step_index` values. Classify sessions starting with `USER_EXPLICIT`/`USER_INPUT` as interactive, and sessions starting with `SYSTEM`/`SYSTEM_MESSAGE` carrying a structured `[Message] ... sender=<id>` header as subagent sessions with that raw parent ID (`lineage_verified = false` unless verified by `conversation_summaries.db`). Settle a complete Antigravity parse with no searchable chunks as `empty`, using the same catalog and snapshot retirement rules as Factory Droid.
+
+Retain only plain text from `USER_EXPLICIT`/`USER_INPUT` and text-bearing `MODEL`/`PLANNER_RESPONSE` records. Extract `<USER_REQUEST>...</USER_REQUEST>` bodies as `authored` user text while stripping harness-injected metadata tags; retain unwrapped `USER_INPUT` text with `origin = "unknown"`. Exclude `GENERIC`, `SYSTEM_MESSAGE`, `CHECKPOINT`, `thinking`, `tool_calls`, and token metadata; mark records carrying `truncated_fields` as partial coverage with a warning. Return only the `conversation` view, with source verification against `transcript_full.jsonl`. Do not read Antigravity's binary protobuf `conversations/*.db` databases or live language-server APIs.
 
 ### 5.6 Subagents
 

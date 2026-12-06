@@ -270,6 +270,7 @@ impl IngestEngine {
             HarnessKind::Codex,
             HarnessKind::Claude,
             HarnessKind::Factory,
+            HarnessKind::Antigravity,
         ] {
             h.update(k.as_str().as_bytes());
             h.update(adapter_for(k).parser_version().as_bytes());
@@ -446,7 +447,10 @@ impl IngestEngine {
                  AND NOT (? AND coverage='complete' AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.snapshot_id=sn.id))",
             )
                 .bind(active)
-                .bind(self.sources.kind(&row.source_id) == Some(HarnessKind::Factory))
+                .bind(matches!(
+                    self.sources.kind(&row.source_id),
+                    Some(HarnessKind::Factory | HarnessKind::Antigravity)
+                ))
                 .fetch_optional(&self.index.writer)
                 .await
                 .map_err(IngestError::storage)?;
@@ -458,7 +462,27 @@ impl IngestEngine {
                     rev.strip_prefix(current_revision.as_str())
                         .is_some_and(|t| t.starts_with(':'))
                 };
-                let covered = same_revision && s.get::<String, _>("fingerprint") == fp;
+                let mut covered = same_revision && s.get::<String, _>("fingerprint") == fp;
+                if covered
+                    && self.sources.kind(&row.source_id) == Some(HarnessKind::Antigravity)
+                    && let Some(path) = row.path.as_deref()
+                    && let Some(meta) = crate::source::antigravity::lookup_summary_for_transcript(
+                        Path::new(path),
+                        &row.native_id,
+                    )
+                    .await
+                {
+                    let stored = crate::source::antigravity::StoredSummaryState {
+                        native_title: row.native_title.as_deref(),
+                        cwd: row.cwd.as_deref(),
+                        session_kind: &row.session_kind,
+                        lineage_native_id: row.lineage_native_id.as_deref(),
+                        lineage_verified: row.lineage_verified,
+                    };
+                    if crate::source::antigravity::summary_drifted(&stored, &meta) {
+                        covered = false;
+                    }
+                }
                 if covered {
                     if let Some(source) = native.as_mut()
                         && let Err(error) = source.verify(&self.index, &row, &cancel).await

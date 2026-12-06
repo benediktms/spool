@@ -1,0 +1,2 @@
+{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-26T10:00:01Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T10:00:01Z sender=a1b2c3d4-0000-4000-8000-000000000001 priority=MESSAGE_PRIORITY_HIGH content=Inspect specimen"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T10:00:02Z","model":"gemini-fixture","input_tokens":50,"cache_read_tokens":0,"output_tokens":10,"content":"childgarnet"}

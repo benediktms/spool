@@ -128,6 +128,9 @@ impl SessionRow {
             ReadSource::Jsonl { adapter, .. } if adapter.kind() == HarnessKind::Factory => {
                 Some("Factory JSONL")
             }
+            ReadSource::Jsonl { adapter, .. } if adapter.kind() == HarnessKind::Antigravity => {
+                Some("Antigravity JSONL")
+            }
             _ => None,
         };
         if let Some(description) = description.filter(|_| view != View::Conversation) {
@@ -384,12 +387,14 @@ impl ReadService {
                     .ok_or_else(forbidden)?,
                 native_session: native_id.to_owned(),
             }),
-            HarnessKind::Omp | HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Factory => {
-                Ok(ReadSource::Jsonl {
-                    path,
-                    adapter: adapter_for(entry.kind),
-                })
-            }
+            HarnessKind::Omp
+            | HarnessKind::Codex
+            | HarnessKind::Claude
+            | HarnessKind::Factory
+            | HarnessKind::Antigravity => Ok(ReadSource::Jsonl {
+                path,
+                adapter: adapter_for(entry.kind),
+            }),
         }
     }
 

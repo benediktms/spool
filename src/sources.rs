@@ -10,7 +10,9 @@ use crate::config::{Config, SourceConfig, is_absolute_database_path};
 use crate::domain::HarnessKind;
 use crate::domain::RecordMeta;
 use crate::source::session::{JsonlSessionSource, SessionSource};
-use crate::source::{ObservationChange, OpenedSource, ScanOutcome, SourceError, SourceFileInfo};
+use crate::source::{
+    JsonlLayout, ObservationChange, OpenedSource, ScanOutcome, SourceError, SourceFileInfo,
+};
 use anyhow::Context;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -140,6 +142,10 @@ impl SourceRegistry {
             HarnessKind::Omp | HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Factory => {
                 Some(Box::new(JsonlSessionSource::new(entry.roots)))
             }
+            HarnessKind::Antigravity => Some(Box::new(JsonlSessionSource::with_layout(
+                entry.roots,
+                JsonlLayout::AntigravityRoot,
+            ))),
             HarnessKind::OpenCode => None,
         }
     }
