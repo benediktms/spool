@@ -1144,6 +1144,43 @@ async fn lease_count_and_retained_byte_bounds_reject_new_reads() {
 }
 
 #[tokio::test]
+async fn retained_byte_bound_counts_each_pinned_snapshot_once() {
+    use spool::transcript::lease::PinTarget;
+    let mut env = Env::new().await;
+    let mut targets = Vec::new();
+    let mut sizes = Vec::new();
+    for name in ["a.jsonl", "b.jsonl", "c.jsonl"] {
+        let (sid, _) = env.indexed(name, &linear(3)).await;
+        let (snap, bytes): (String, i64) = sqlx::query_as(
+            "SELECT s.id, s.retained_bytes FROM sessions ss JOIN snapshots s ON s.id = ss.active_snapshot_id WHERE ss.id = ?",
+        )
+        .bind(&sid)
+        .fetch_one(&env.index.writer)
+        .await
+        .unwrap();
+        targets.push(PinTarget {
+            session_id: sid,
+            snapshot_id: snap,
+        });
+        sizes.push(bytes);
+    }
+    let budget = u64::try_from(sizes[0] + sizes[1]).unwrap();
+    env.reconfigure(|c| c.reader.max_retained_lease_bytes = budget);
+    let [a, b, c] = [&targets[0], &targets[1], &targets[2]];
+    for _ in 0..20 {
+        env.leases.pin(std::slice::from_ref(a)).await.unwrap();
+    }
+    env.leases.pin(&[a.clone(), a.clone()]).await.unwrap();
+    env.leases.pin(&[a.clone(), b.clone()]).await.unwrap();
+    let e = env.leases.pin(std::slice::from_ref(c)).await.unwrap_err();
+    assert_eq!(e.code, "RESOURCE_LIMIT");
+    assert!(e.retryable);
+    env.clock.advance_ms(1_800_001);
+    env.svc.sweep().await.unwrap();
+    env.leases.pin(std::slice::from_ref(c)).await.unwrap();
+}
+
+#[tokio::test]
 async fn altered_and_rotated_handles_fail_explicitly() {
     let env = Env::new().await;
     let (sid, _) = env.indexed("a.jsonl", &linear(6)).await;

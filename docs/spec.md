@@ -486,7 +486,7 @@ The following is the required logical model; names may change if the migration a
 | `exclusions` | Source/session inclusion overrides and reasons, without transcript content |
 | `app_meta` | Schema version, active embedding profile, index epoch, persisted application settings needed for reconciliation |
 | `read_manifests` | Manifest ID, session ID, snapshot ID, snapshot kind (`indexed` or `source_read`), observed source identity and prefix endpoint, record-graph and locator references needed for pinned reads, pinned serializer versions, creation time, retained bytes |
-| `read_leases` | Lease ID, manifest ID, expiry, state, bytes charged (pinned retained bytes plus `lease_refs` payload bytes). Search match handles and read cursors reference a lease. |
+| `read_leases` | Lease ID, manifest ID, expiry, state, bytes charged (the lease's `lease_refs` payload bytes). Retained-byte pressure is the retained bytes of each distinct snapshot that a live lease pins, counted once however many leases pin it, plus the bytes charged to live leases. Search match handles and read cursors reference a lease. |
 | `lease_refs` | Lease ID, reference ID, kind (`match` or `cursor`), payload. Holds the span list of a match reference and the resolved selection of a cursor; rows are removed with their lease. |
 
 Only persist record-graph metadata needed for conversational ancestry and source resolution. Do not copy every raw record body into SQLite. Tool retrieval can seek or scan the original source on demand.

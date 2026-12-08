@@ -1,5 +1,6 @@
 //! Bounded read leases (spec 14.2.8). A lease pins manifests (and, through them, retired
-//! conversational snapshots) until it expires. Limits: active lease count and charged bytes.
+//! conversational snapshots) until it expires. Limits: active lease count and retained bytes,
+//! i.e. distinct pinned snapshots plus each lease's charged `lease_refs` payload bytes.
 
 use super::selection::app_err;
 use crate::clock::SharedClock;
@@ -8,6 +9,7 @@ use crate::ids::new_id;
 use crate::ipc::AppError;
 use crate::storage::index::Index;
 use sqlx::{QueryBuilder, Row, Sqlite};
+use std::collections::HashSet;
 
 const REF_ROWS_PER_INSERT: usize = 100;
 
@@ -70,13 +72,24 @@ impl LeaseManager {
         let now = self.clock.now_ms();
         let expires = now + self.ttl_ms();
         let mut tx = self.index.writer.begin().await.map_err(storage_err)?;
-        let (live, live_bytes): (i64, i64) = sqlx::query_as(
+        let (live, ref_bytes): (i64, i64) = sqlx::query_as(
             "SELECT count(*), COALESCE(sum(bytes_charged),0) FROM read_leases WHERE state='live' AND expires_at > ?",
         )
         .bind(now)
         .fetch_one(&mut *tx)
         .await
         .map_err(storage_err)?;
+        let live_manifests: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT m.id, m.retained_bytes FROM read_manifests m WHERE m.id IN \
+             (SELECT lm.manifest_id FROM lease_manifests lm JOIN read_leases l ON l.id = lm.lease_id \
+              WHERE l.state='live' AND l.expires_at > ?)",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage_err)?;
+        let pinned_bytes: i64 = live_manifests.iter().map(|(_, b)| b).sum();
+        let mut pinned: HashSet<String> = live_manifests.into_iter().map(|(id, _)| id).collect();
         let mut manifests = Vec::with_capacity(targets.len());
         let mut bytes = 0i64;
         for t in targets {
@@ -99,7 +112,6 @@ impl LeaseManager {
                 return Err(AppError::new("SESSION_NOT_FOUND", "no accessible session"));
             }
             let retained: i64 = row.get("retained_bytes");
-            bytes += retained;
             let existing: Option<String> =
                 sqlx::query_scalar("SELECT id FROM read_manifests WHERE snapshot_id = ?")
                     .bind(&t.snapshot_id)
@@ -131,10 +143,13 @@ impl LeaseManager {
                     id
                 }
             };
+            if pinned.insert(id.clone()) {
+                bytes += retained;
+            }
             manifests.push(id);
         }
         if live as usize >= self.cfg.max_active_leases
-            || (live_bytes + bytes) as u64 > self.cfg.max_retained_lease_bytes
+            || (pinned_bytes + ref_bytes + bytes) as u64 > self.cfg.max_retained_lease_bytes
         {
             let mut e = AppError::new(
                 "RESOURCE_LIMIT",
@@ -149,7 +164,7 @@ impl LeaseManager {
             .bind(&lease_id)
             .bind(expires)
             .bind("live")
-            .bind(bytes)
+            .bind(0i64)
             .bind(now)
             .execute(&mut *tx)
             .await
