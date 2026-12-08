@@ -20,6 +20,7 @@ const MANAGED_COMMENT: &str = "# Managed by spool; regenerate with `spool servic
 /// launchd waits this long after SIGTERM before SIGKILL; above the daemon's 15 s graceful target.
 const EXIT_TIMEOUT_SECS: u32 = 20;
 const THROTTLE_SECS: u32 = 30;
+const TEARDOWN_BUDGET: Duration = Duration::from_secs(EXIT_TIMEOUT_SECS as u64 + 10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -376,6 +377,23 @@ impl ServiceManager {
         Ok(())
     }
 
+    fn bootout_and_wait(&self, deadline: Instant) -> Result<()> {
+        let target = self.target();
+        self.ctl_ok("launchctl", &["bootout", &target])?;
+        while self.ctl("launchctl", &["print", &target])?.success {
+            if Instant::now() >= deadline {
+                bail!(
+                    "{} is still shutting down after `launchctl bootout`; retry once it has exited",
+                    self.cfg.label
+                );
+            }
+            std::thread::sleep(
+                Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        Ok(())
+    }
+
     fn systemctl(&self, args: &[&str]) -> Result<CmdOutput> {
         let mut a = vec!["--user"];
         a.extend_from_slice(args);
@@ -475,9 +493,10 @@ impl ServiceManager {
                         path.display()
                     );
                 }
+                let deadline = Instant::now() + budget;
                 let replacing = self.state()?.registered == Some(true);
                 if replacing {
-                    self.ctl_ok("launchctl", &["bootout", &self.target()])?;
+                    self.bootout_and_wait(deadline)?;
                 }
                 self.write_definition()?;
                 let domain = self.domain();
@@ -486,7 +505,6 @@ impl ServiceManager {
                     domain,
                     path.to_string_lossy().into_owned(),
                 ];
-                let deadline = Instant::now() + budget;
                 let mut previous_failure = None;
                 loop {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -581,13 +599,17 @@ impl ServiceManager {
 
     /// launchd: `bootout` (unloads until the next `start`/login). systemd: `stop`.
     pub fn stop(&self) -> Result<String> {
+        self.stop_within(TEARDOWN_BUDGET)
+    }
+
+    fn stop_within(&self, budget: Duration) -> Result<String> {
         self.refuse_root()?;
         match self.cfg.platform {
             Platform::Launchd => {
                 if self.state()?.registered != Some(true) {
                     return Ok(format!("{} is not loaded", self.cfg.label));
                 }
-                self.ctl_ok("launchctl", &["bootout", &self.target()])?;
+                self.bootout_and_wait(Instant::now() + budget)?;
                 Ok(format!(
                     "stopped and unloaded {} (`spool service start` loads it again)",
                     self.cfg.label
@@ -649,7 +671,7 @@ impl ServiceManager {
         match self.cfg.platform {
             Platform::Launchd => {
                 if self.state()?.registered == Some(true) {
-                    self.ctl_ok("launchctl", &["bootout", &self.target()])?;
+                    self.bootout_and_wait(Instant::now() + TEARDOWN_BUDGET)?;
                 }
             }
             Platform::Systemd => {
@@ -673,13 +695,30 @@ impl ServiceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct RetryRunner {
         failures: AtomicUsize,
         bootout_fails: bool,
         loaded: bool,
         bootstraps: AtomicUsize,
+        teardown_polls: usize,
+        booted_out: AtomicBool,
+        polls_after_bootout: AtomicUsize,
+    }
+
+    impl RetryRunner {
+        fn new(failures: usize, bootout_fails: bool, loaded: bool, teardown_polls: usize) -> Self {
+            Self {
+                failures: AtomicUsize::new(failures),
+                bootout_fails,
+                loaded,
+                bootstraps: AtomicUsize::new(0),
+                teardown_polls,
+                booted_out: AtomicBool::new(false),
+                polls_after_bootout: AtomicUsize::new(0),
+            }
+        }
     }
 
     impl CommandRunner for RetryRunner {
@@ -687,11 +726,17 @@ mod tests {
             let mut success = true;
             let mut stderr = "";
             match args[0].as_str() {
-                "print" => success = self.loaded,
+                "print" => {
+                    success = self.loaded
+                        && (!self.booted_out.load(Ordering::SeqCst)
+                            || self.polls_after_bootout.fetch_add(1, Ordering::SeqCst)
+                                < self.teardown_polls);
+                }
                 "bootout" if self.bootout_fails => {
                     success = false;
                     stderr = "bootout error";
                 }
+                "bootout" => self.booted_out.store(true, Ordering::SeqCst),
                 "bootstrap" => {
                     self.bootstraps.fetch_add(1, Ordering::SeqCst);
                     if self
@@ -734,12 +779,7 @@ mod tests {
     fn replacement_retries_transient_bootstrap_and_preserves_failure() {
         for failures in [2, usize::MAX] {
             let dir = tempfile::tempdir().unwrap();
-            let runner = Arc::new(RetryRunner {
-                failures: AtomicUsize::new(failures),
-                bootout_fails: false,
-                loaded: true,
-                bootstraps: AtomicUsize::new(0),
-            });
+            let runner = Arc::new(RetryRunner::new(failures, false, true, 0));
             let manager = retry_manager(dir.path(), runner.clone());
             let start = Instant::now();
             let budget = if failures == 2 {
@@ -767,12 +807,7 @@ mod tests {
     fn first_install_and_bootout_failure_do_not_retry_or_write() {
         for loaded in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let runner = Arc::new(RetryRunner {
-                failures: AtomicUsize::new(5),
-                bootout_fails: true,
-                loaded,
-                bootstraps: AtomicUsize::new(0),
-            });
+            let runner = Arc::new(RetryRunner::new(5, true, loaded, 0));
             let manager = retry_manager(dir.path(), runner.clone());
             assert!(
                 manager
@@ -787,6 +822,26 @@ mod tests {
                 assert!(!manager.definition_path().exists());
             }
         }
+    }
+
+    #[test]
+    fn stop_returns_only_after_the_job_is_unregistered() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Arc::new(RetryRunner::new(0, false, true, 3));
+        let manager = retry_manager(dir.path(), runner.clone());
+        manager.stop_within(Duration::from_secs(5)).unwrap();
+        assert_eq!(runner.polls_after_bootout.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn stop_fails_when_the_job_outlives_the_teardown_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Arc::new(RetryRunner::new(0, false, true, usize::MAX));
+        let manager = retry_manager(dir.path(), runner);
+        let start = Instant::now();
+        let error = manager.stop_within(Duration::from_millis(250)).unwrap_err();
+        assert!(error.to_string().contains("still shutting down"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

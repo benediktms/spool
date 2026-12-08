@@ -285,7 +285,8 @@ fn launchd_install_start_stop_restart_uninstall_sequence() {
     m.install().unwrap();
     let c = rec.calls();
     assert_eq!(c[1], format!("launchctl bootout gui/501/{label}"));
-    assert!(c[2].starts_with("launchctl bootstrap gui/501 "), "{c:?}");
+    assert_eq!(c[2], format!("launchctl print gui/501/{label}"));
+    assert!(c[3].starts_with("launchctl bootstrap gui/501 "), "{c:?}");
 
     rec.calls.lock().clear();
     m.restart().unwrap();
