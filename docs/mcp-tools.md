@@ -182,6 +182,10 @@ overall state: `ready`, `lexical_only`, `ingesting`, `provider_blocked`, `ingest
 `unsupported_format` or `storage_error`. "Daemon healthy" does not mean every file has been
 embedded. It never returns API keys, the signing key, transcript text or full queries.
 
+`warnings` lists background job problems that do not change the overall state. Each has a `code` and a `message`:
+`worker_failures` (a worker failed at least 10 times in 24 hours; restarts after a system sleep do not count) and
+`maintenance_overdue` (hourly maintenance has not completed for 3 hours).
+
 For Factory Droid and Antigravity, a valid transcript with no searchable text is cataloged as `empty`, not
 `indexed`. It has no published index snapshot. `sessions_total` still includes catalog entries;
 `sessions_by_state.empty` and `queue.empty` report eligible empty sessions separately.

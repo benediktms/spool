@@ -7,7 +7,8 @@ use crate::daemon::BASELINE_ID;
 use crate::ipc::AppError;
 use crate::jobs::ops::{self, storage_err};
 use crate::jobs::payload::INGEST_QUEUE;
-use crate::jobs::scheduler::{file_sizes, storage_paused};
+use crate::jobs::scheduler::{MAINTENANCE_EVERY, file_sizes, storage_paused};
+use crate::jobs::supervisor::WorkerStatus;
 use crate::storage::catalog;
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,8 @@ const MAX_LIMIT: i64 = 100;
 /// Expensive derived figures (vector coverage, covered sessions) are cached this long so a CLI
 /// `--wait` polling loop cannot turn status into a repeated full scan.
 const CACHE_TTL: Duration = Duration::from_secs(10);
+const WORKER_FAILURES_WARNING: usize = 10;
+const MAINTENANCE_OVERDUE_MS: i64 = 3 * MAINTENANCE_EVERY.as_millis() as i64;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -44,6 +47,7 @@ pub struct IndexStatusOutput {
     pub status: String,
     /// Every state that currently applies (`status` is the most important one).
     pub states: Vec<String>,
+    pub warnings: Vec<Value>,
     pub daemon_version: String,
     pub baseline: String,
     pub sources: Vec<Value>,
@@ -75,6 +79,28 @@ fn limit_of(v: Option<i64>) -> Result<i64, AppError> {
             "limit must be between 1 and 100",
         )),
     }
+}
+
+fn job_warnings(workers: [&WorkerStatus; 2], maintained_ms: i64, now: i64) -> Vec<Value> {
+    let mut warnings: Vec<Value> = workers
+        .into_iter()
+        .filter(|w| w.failures_24h >= WORKER_FAILURES_WARNING)
+        .map(|w| {
+            json!({
+                "code": "worker_failures",
+                "message": format!("{} failed {} times in the last 24 hours (last error: {}); see `spool logs`", w.name, w.failures_24h, w.last_error.as_deref().unwrap_or("unknown")),
+            })
+        })
+        .collect();
+
+    let overdue_ms = now - maintained_ms;
+    if overdue_ms >= MAINTENANCE_OVERDUE_MS {
+        warnings.push(json!({
+            "code": "maintenance_overdue",
+            "message": format!("hourly maintenance has not completed for {} hours; see `spool logs`", overdue_ms / 3_600_000),
+        }));
+    }
+    warnings
 }
 
 /// Bytes in free pages of the main database file. SQLite reuses them for new data. Only an explicit
@@ -251,6 +277,18 @@ impl ControlService {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
 
+        let last_maintenance = catalog::app_meta_get(idx, "maintenance.last")
+            .await
+            .map_err(storage_err)?
+            .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+            .and_then(|v| v["at_ms"].as_i64())
+            .unwrap_or(0);
+        let warnings = job_warnings(
+            [&health.ingest, &health.control],
+            last_maintenance.max(d.jobs.started_ms()),
+            now,
+        );
+
         // state flags
         let bootstrapping = sources
             .iter()
@@ -298,6 +336,7 @@ impl ControlService {
         Ok(IndexStatusOutput {
             status,
             states: states.into_iter().map(String::from).collect(),
+            warnings,
             daemon_version: env!("CARGO_PKG_VERSION").into(),
             baseline: BASELINE_ID.into(),
             sources,

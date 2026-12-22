@@ -174,7 +174,7 @@ spool handles rotate-key              # revokes every issued handle and cursor
   permissions (0700/0600) including the signing key, credential file, databases and WAL files;
   signing key loadability; databases; SQLite + FTS5 capability (an offline in-memory probe; live
   databases are never opened by `doctor`); each source's roots and adapter registration; embedding
-  profile and consent state; daemon/queue/worker health through the daemon's status; service
+  profile and consent state; daemon/queue/worker health and job warnings through the daemon's status; service
   registration; log directory. Exit code 1 if any check fails; warnings (e.g. daemon not running,
   service not installed) do not fail. `--probe-provider` is the only check that contacts a provider
   and only when hosted processing is approved and a credential exists.

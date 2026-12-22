@@ -34,7 +34,7 @@ const REPAIR_PAGE: i64 = 200;
 const DISCOVERY_TICK: &str = "tick:discover:";
 const MAINTENANCE_TICK: &str = "tick:maintain:";
 const FIRST_MAINTENANCE_AFTER: Duration = Duration::from_secs(60);
-const MAINTENANCE_EVERY: Duration = Duration::from_secs(3600);
+pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(3600);
 
 pub fn backend_err(_: impl std::fmt::Display) -> AppError {
     AppError {
