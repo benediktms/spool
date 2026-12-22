@@ -144,7 +144,8 @@ cfg_struct!(SearchConfig {
     max_matches_per_session: usize = 32,
     candidate_limit: usize = 200,
     max_candidate_limit: usize = 2000,
-    rrf_constant: u32 = 60,
+    rrf_constant: u32 = 5,
+    rrf_semantic_weight: f64 = 0.5,
     semantic_scan_concurrency: usize = 2,
     vector_batch_bytes: usize = 8 * 1024 * 1024,
     query_embedding_fallback_ms: u64 = 2000,
@@ -370,6 +371,10 @@ impl Config {
         ensure!(
             s.max_search_response_bytes >= 4096,
             "search.max_search_response_bytes too small"
+        );
+        ensure!(
+            s.rrf_semantic_weight.is_finite() && s.rrf_semantic_weight > 0.0,
+            "search.rrf_semantic_weight must be a positive number"
         );
         let r = &self.reader;
         ensure!(

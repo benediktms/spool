@@ -735,11 +735,13 @@ Obtain the query embedding before opening the local retrieval snapshot. Use a sh
 
 ### 13.5 Fusion and grouping
 
-Initially retrieve up to 200 candidates from each retriever. Combine ranks using the application-defined reciprocal-rank formula:
+Initially retrieve up to 200 candidates from each retriever. Combine ranks using the application-defined weighted reciprocal-rank formula:
 
 ```text
-score(chunk) = sum over available retrievers of 1 / (60 + rank)
+score(chunk) = sum over available retrievers of weight / (rrf_constant + rank)
 ```
+
+`rrf_constant` defaults to 5. The lexical weight is 1 and the semantic weight is `rrf_semantic_weight`, which defaults to 0.5. The small constant keeps a top hit from one retriever above a chunk that both retrievers rank poorly.
 
 Ranks start at one. Missing candidates contribute zero. This is a deterministic ranking heuristic, not a calibrated relevance probability.
 
@@ -1372,7 +1374,8 @@ max_limit = 50
 max_matches_per_session = 32
 candidate_limit = 200
 max_candidate_limit = 2000
-rrf_constant = 60
+rrf_constant = 5
+rrf_semantic_weight = 0.5
 semantic_scan_concurrency = 2
 vector_batch_bytes = 8388608
 query_embedding_fallback_ms = 2000

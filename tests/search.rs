@@ -446,8 +446,8 @@ async fn fusion_is_deterministic_and_uses_reciprocal_rank() {
     for r in a["results"].as_array().unwrap() {
         for m in r["matches"].as_array().unwrap() {
             let d = &m["debug"];
-            let part = |k: &str| d[k].as_u64().map_or(0.0, |rank| 1.0 / (60.0 + rank as f64));
-            let want = part("lexical_rank") + part("semantic_rank");
+            let part = |k: &str| d[k].as_u64().map_or(0.0, |rank| 1.0 / (5.0 + rank as f64));
+            let want = part("lexical_rank") + 0.5 * part("semantic_rank");
             assert!(
                 (d["fused_score"].as_f64().unwrap() - want).abs() < 1e-12,
                 "{d}"
@@ -473,7 +473,11 @@ async fn fusion_is_deterministic_and_uses_reciprocal_rank() {
 
 #[tokio::test]
 async fn prefer_recent_only_reorders_near_ties() {
-    let env = Env::with(|c| c.search.max_search_response_bytes = 1 << 20).await;
+    let env = Env::with(|c| {
+        c.search.max_search_response_bytes = 1 << 20;
+        c.search.rrf_constant = 60;
+    })
+    .await;
     // 48 identical sessions: RRF scores of adjacent ranks differ by < 1% only deep in the list.
     for i in 0..48 {
         env.simple_with(

@@ -50,6 +50,22 @@ Per-category Hit@5 (hits/queries):
 Branch hygiene: for the forked session, lexical excerpts of the "sqlite" and the "postgres" branch queries never
 contain text from the sibling branch.
 
+## Fusion defaults on real sessions (observed 2026-12-22)
+
+426 native session titles were used as queries, with the titled session as the only correct answer, over a
+private 672-session index. Parameters were chosen on 218 queries. These are the 208 held-out queries:
+
+| mode | Recall@5 | Recall@10 | MRR@10 |
+|---|---|---|---|
+| lexical | 0.812 | 0.851 | 0.684 |
+| semantic | 0.707 | 0.750 | 0.617 |
+| hybrid, `rrf_constant` 60, equal weights (previous default) | 0.721 | 0.812 | 0.646 |
+| hybrid, `rrf_constant` 5, semantic weight 0.5 (current default) | 0.812 | 0.875 | 0.692 |
+
+The MRR gain over the previous default is +0.046 (95% bootstrap interval +0.017 to +0.075). The gain over lexical,
++0.008 (-0.015 to +0.031), is not conclusive. Titles are not real user queries and may favour lexical retrieval.
+Fusion was replayed offline from each retriever's ranks; the replay matched the live engine's top 10 on 24 queries.
+
 ## Observations worth acting on
 
 * Lexical retrieval ORs every query token, including English function words ("the", "for", "on"). On
