@@ -37,8 +37,6 @@ pub struct DiscoverSessions {
     pub selection: DiscoverySelection,
     /// Explicit operations carry their id; periodic discovery has none (no table churn per tick).
     pub operation_id: Option<String>,
-    /// Periodic discovery re-arms itself with Apalis scheduling (`run_after`) when it finishes.
-    pub recurring: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +53,6 @@ pub struct MaintainIndex {
     pub payload_version: u32,
     pub operation_id: Option<String>,
     pub scope: MaintenanceScope,
-    pub recurring: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -38,7 +38,6 @@ pub type JobError = Box<dyn std::error::Error + Send + Sync>;
 pub const EXHAUSTED_REST: Duration = Duration::from_secs(15 * 60);
 const CAPACITY_RECHECK_MS: u64 = 10_000;
 const STORAGE_REST: Duration = Duration::from_secs(5 * 60);
-const MAINTENANCE_EVERY: Duration = Duration::from_secs(3600);
 const STAGING_MAX_AGE_MS: i64 = 3_600_000;
 const EMBEDDING_GRACE_MS: i64 = 3_600_000;
 const JOB_PRUNE_THRESHOLD: i64 = 500;
@@ -560,55 +559,6 @@ pub async fn control_job(ctx: Arc<JobCtx>, job: ControlJob) -> Result<(), JobErr
     }
 }
 
-/// Arm the next recurring discovery tick with Apalis scheduling (`run_after`). The tick that was
-/// missed while the daemon was stopped is not persisted by magic: startup reconciliation covers it.
-pub async fn schedule_discovery_tick(
-    ctx: &JobCtx,
-    delay: Duration,
-) -> Result<String, crate::ipc::AppError> {
-    let due = ctx.clock.now_ms() / 1000 + delay.as_secs() as i64;
-    let job = ControlJob::Discover(DiscoverSessions {
-        payload_version: PAYLOAD_VERSION,
-        source_ids: vec![],
-        selection: DiscoverySelection::Auto,
-        operation_id: None,
-        recurring: true,
-    });
-    let id = ctx
-        .sub
-        .push_control(
-            job,
-            &format!("tick:discover:{due}:{}", crate::ids::new_id("t")),
-            Some(delay),
-        )
-        .await?;
-    let _ = catalog::app_meta_set(&ctx.index, "tick.discovery.task", &id).await;
-    Ok(id)
-}
-
-pub async fn schedule_maintenance_tick(
-    ctx: &JobCtx,
-    delay: Duration,
-) -> Result<String, crate::ipc::AppError> {
-    let due = ctx.clock.now_ms() / 1000 + delay.as_secs() as i64;
-    let job = ControlJob::Maintain(MaintainIndex {
-        payload_version: PAYLOAD_VERSION,
-        operation_id: None,
-        scope: MaintenanceScope::Routine,
-        recurring: true,
-    });
-    let id = ctx
-        .sub
-        .push_control(
-            job,
-            &format!("tick:maintain:{due}:{}", crate::ids::new_id("t")),
-            Some(delay),
-        )
-        .await?;
-    let _ = catalog::app_meta_set(&ctx.index, "tick.maintenance.task", &id).await;
-    Ok(id)
-}
-
 async fn discover(ctx: &Arc<JobCtx>, d: DiscoverSessions) -> Result<(), JobError> {
     let ids = if d.source_ids.is_empty() {
         ctx.sources.enabled_ids()
@@ -630,14 +580,6 @@ async fn discover(ctx: &Arc<JobCtx>, d: DiscoverSessions) -> Result<(), JobError
             ctx.reconciler.kick();
             if ctx.is_shutting_down() {
                 return Err(shutdown_err());
-            }
-            if d.recurring {
-                schedule_discovery_tick(
-                    ctx,
-                    Duration::from_secs(ctx.cfg.discovery.interval_seconds),
-                )
-                .await
-                .map_err(|e| Box::new(e) as JobError)?;
             }
             Ok(())
         }
@@ -855,11 +797,6 @@ async fn maintain(ctx: &Arc<JobCtx>, m: MaintainIndex) -> Result<(), JobError> {
         .await
         .ok();
         ops::set_state(idx, op, "done", None, now).await.ok();
-    }
-    if m.recurring && !ctx.is_shutting_down() {
-        schedule_maintenance_tick(ctx, MAINTENANCE_EVERY)
-            .await
-            .map_err(|e| Box::new(e) as JobError)?;
     }
     Ok(())
 }
