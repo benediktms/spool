@@ -926,7 +926,7 @@ impl SearchService {
                 .map(|lq| (false, &lq.hits[..lq.hits.len().min(l)]))
                 .chain(sems.iter().map(|s| (true, &s[..s.len().min(l)])))
                 .collect();
-            let fused = fuse(&lists, k);
+            let fused = fuse(&lists, k, self.cfg.search.rrf_semantic_weight);
             let missing: Vec<i64> = fused
                 .iter()
                 .map(|f| f.rowid)
@@ -1541,9 +1541,10 @@ fn map_embed_error(e: EmbedError) -> AppError {
 
 /// RRF over the (already windowed) candidate lists (`true` = semantic); ranks start at one; ties break on the
 /// stable chunk id. A chunk keeps its best rank per retriever kind.
-fn fuse(lists: &[(bool, &[Scored])], k: f64) -> Vec<Fused> {
+fn fuse(lists: &[(bool, &[Scored])], k: f64, semantic_weight: f64) -> Vec<Fused> {
     let mut map: HashMap<i64, Fused> = HashMap::new();
     for (semantic, list) in lists {
+        let weight = if *semantic { semantic_weight } else { 1.0 };
         for (i, c) in list.iter().enumerate() {
             let e = map.entry(c.rowid).or_insert_with(|| Fused {
                 rowid: c.rowid,
@@ -1552,7 +1553,7 @@ fn fuse(lists: &[(bool, &[Scored])], k: f64) -> Vec<Fused> {
                 lex: None,
                 sem: None,
             });
-            e.score += 1.0 / (k + (i + 1) as f64);
+            e.score += weight / (k + (i + 1) as f64);
             let slot = if *semantic { &mut e.sem } else { &mut e.lex };
             if slot.is_none_or(|(r, _)| i + 1 < r) {
                 *slot = Some((i + 1, c.score));
@@ -1710,6 +1711,31 @@ mod strategy_tests {
     use crate::embeddings::FakeProvider;
     use crate::transcript::handle::HandleKey;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_top_lexical_hit_outranks_mediocre_agreement() {
+        let hits = |ids: std::ops::Range<i64>| -> Vec<Scored> {
+            ids.map(|rowid| Scored {
+                rowid,
+                logical_id: format!("{rowid:03}"),
+                score: 1.0,
+            })
+            .collect()
+        };
+        let lexical = hits(1..51);
+        let mut semantic = hits(101..150);
+        semantic.extend(hits(50..51));
+        let search = crate::config::SearchConfig::default();
+        let fused = fuse(
+            &[(false, &lexical), (true, &semantic)],
+            f64::from(search.rrf_constant),
+            search.rrf_semantic_weight,
+        );
+        let rank = |id| fused.iter().position(|f| f.rowid == id).unwrap();
+        assert_eq!(rank(1), 0, "best lexical hit wins");
+        assert!(rank(1) < rank(50), "agreement at rank 50 must not beat it");
+        assert!(rank(1) < rank(101), "nor the best semantic-only hit");
+    }
 
     fn select_windows(rows: &[(i64, &str, &[&str])], limit: usize) -> Vec<GMatch> {
         let fused: Vec<_> = rows
