@@ -424,10 +424,7 @@ impl JobSystem {
             control_abort: Arc::default(),
             tasks: Mutex::new(Vec::new()),
         });
-        // Startup reconciliation (spec 17.1 step 7): a tick that never fired while we were stopped is
-        // not persisted, so discover immediately, make sure the recurring chains exist, then
-        // reconcile desired work against the queue.
-        me.ensure_recurring().await?;
+        me.submit_catch_up_discovery().await?;
         let mut tasks = vec![
             supervise(
                 ctx.clone(),
@@ -452,8 +449,7 @@ impl JobSystem {
         Ok(me)
     }
 
-    /// Catch-up discovery now; recurring discovery/maintenance chains if none is live.
-    async fn ensure_recurring(&self) -> anyhow::Result<()> {
+    async fn submit_catch_up_discovery(&self) -> anyhow::Result<()> {
         let ctx = &self.ctx;
         let now = ctx.clock.now_ms();
         let catch_up = ControlJob::Discover(DiscoverSessions {
@@ -461,7 +457,6 @@ impl JobSystem {
             source_ids: vec![],
             selection: DiscoverySelection::Auto,
             operation_id: None,
-            recurring: false,
         });
         ctx.sub
             .push_control(
@@ -471,34 +466,6 @@ impl JobSystem {
             )
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
-        for (key, discovery) in [
-            ("tick.discovery.task", true),
-            ("tick.maintenance.task", false),
-        ] {
-            let live = match catalog::app_meta_get(&ctx.index, key).await? {
-                Some(id) => {
-                    ctx.sub
-                        .live_ids(&[id])
-                        .await
-                        .map_err(|e| anyhow::anyhow!(e.message))?
-                        .len()
-                        == 1
-                }
-                None => false,
-            };
-            if !live {
-                let r = if discovery {
-                    handlers::schedule_discovery_tick(
-                        ctx,
-                        Duration::from_secs(ctx.cfg.discovery.interval_seconds),
-                    )
-                    .await
-                } else {
-                    handlers::schedule_maintenance_tick(ctx, Duration::from_secs(60)).await
-                };
-                r.map_err(|e| anyhow::anyhow!(e.message))?;
-            }
-        }
         Ok(())
     }
 
@@ -751,7 +718,6 @@ impl JobSystem {
             source_ids,
             selection,
             operation_id: Some(op.id.clone()),
-            recurring: false,
         });
         self.push_control_for(&op, job, created).await
     }
@@ -780,19 +746,17 @@ impl JobSystem {
             payload_version: PAYLOAD_VERSION,
             operation_id: Some(op.id.clone()),
             scope,
-            recurring: false,
         });
         self.push_control_for(&op, job, created).await
     }
 
-    /// Discovery of one source outside the recurring chain (e.g. right after `sources enable`).
+    /// Discovery of one source outside the recurring ticks (e.g. right after `sources enable`).
     pub async fn submit_auto_discovery(&self, source: &str) -> Result<String, AppError> {
         let job = ControlJob::Discover(DiscoverSessions {
             payload_version: PAYLOAD_VERSION,
             source_ids: vec![source.to_string()],
             selection: DiscoverySelection::Auto,
             operation_id: None,
-            recurring: false,
         });
         self.ctx
             .sub
@@ -964,7 +928,6 @@ impl JobSystem {
                             source_ids,
                             selection: sel,
                             operation_id: Some(op.id.clone()),
-                            recurring: false,
                         }),
                         &key,
                         None,
@@ -1007,7 +970,6 @@ impl JobSystem {
                             payload_version: PAYLOAD_VERSION,
                             operation_id: Some(op.id.clone()),
                             scope,
-                            recurring: false,
                         }),
                         &key,
                         None,

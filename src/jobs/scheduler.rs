@@ -31,6 +31,10 @@ pub const SLOW_SCAN_EVERY_MS: i64 = 15 * 60 * 1000;
 /// An operation that never reached its Apalis task is failed after this long.
 pub const UNACCEPTED_OP_MS: i64 = 5 * 60 * 1000;
 const REPAIR_PAGE: i64 = 200;
+const DISCOVERY_TICK: &str = "tick:discover:";
+const MAINTENANCE_TICK: &str = "tick:maintain:";
+const FIRST_MAINTENANCE_AFTER: Duration = Duration::from_secs(60);
+const MAINTENANCE_EVERY: Duration = Duration::from_secs(3600);
 
 pub fn backend_err(_: impl std::fmt::Display) -> AppError {
     AppError {
@@ -276,6 +280,32 @@ impl Submitter {
         .await
         .map_err(backend_err)?;
         Ok(v.into_iter().collect())
+    }
+
+    /// Store the next recurring tick unless one with this key prefix is still going to run (or is
+    /// running). Only the reconciler loop may call this: a tick that scheduled its own successor
+    /// would fork when re-delivered and end when that enqueue failed.
+    async fn arm_tick(
+        &self,
+        prefix: &str,
+        job: ControlJob,
+        delay: Duration,
+    ) -> Result<(), AppError> {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM Jobs WHERE job_type = ?1 AND (status IN ('Pending','Queued','Running') OR (status = 'Failed' AND attempts < max_attempts)) AND substr(idempotency_key, 1, length(?2)) = ?2)",
+        )
+        .bind(CONTROL_QUEUE)
+        .bind(prefix)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(backend_err)?;
+        if live {
+            return Ok(());
+        }
+
+        self.push_control(job, &format!("{prefix}{}", ids::new_id("t")), Some(delay))
+            .await?;
+        Ok(())
     }
 
     /// (status, attempts, max_attempts) of one task.
@@ -583,13 +613,42 @@ impl Reconciler {
         Ok(done)
     }
 
+    /// Keep exactly one discovery tick and one maintenance tick scheduled.
+    async fn arm_ticks(&self, maintenance_delay: &mut Duration) -> Result<(), AppError> {
+        let discover = ControlJob::Discover(DiscoverSessions {
+            payload_version: PAYLOAD_VERSION,
+            source_ids: vec![],
+            selection: DiscoverySelection::Auto,
+            operation_id: None,
+        });
+        let interval = Duration::from_secs(self.cfg.discovery.interval_seconds);
+        self.sub
+            .arm_tick(DISCOVERY_TICK, discover, interval)
+            .await?;
+
+        let maintain = ControlJob::Maintain(MaintainIndex {
+            payload_version: PAYLOAD_VERSION,
+            operation_id: None,
+            scope: MaintenanceScope::Routine,
+        });
+        self.sub
+            .arm_tick(MAINTENANCE_TICK, maintain, *maintenance_delay)
+            .await?;
+        *maintenance_delay = MAINTENANCE_EVERY;
+        Ok(())
+    }
+
     /// Reconciler loop: a pass on every kick and at least every `tick`, until `stop` fires.
     pub async fn run_loop(
         self: Arc<Self>,
         tick: Duration,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
+        let mut maintenance_delay = FIRST_MAINTENANCE_AFTER;
         loop {
+            if let Err(e) = self.arm_ticks(&mut maintenance_delay).await {
+                tracing::warn!(code = %e.code, "arming recurring ticks failed");
+            }
             if let Err(e) = self.pass().await {
                 tracing::warn!(code = %e.code, "reconciliation pass failed");
             }

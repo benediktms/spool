@@ -82,13 +82,11 @@ fn payloads_are_small_versioned_references_without_paths_or_text() {
             source_ids: vec!["omp".into()],
             selection: DiscoverySelection::Since { since_ms: 5 },
             operation_id: Some("op".into()),
-            recurring: false,
         }),
         ControlJob::Maintain(MaintainIndex {
             payload_version: 1,
             operation_id: None,
             scope: MaintenanceScope::Routine,
-            recurring: true,
         }),
         ControlJob::Rebuild(RebuildIndex {
             payload_version: 1,
@@ -242,7 +240,7 @@ async fn startup_reconciliation_discovers_and_indexes_and_restart_is_a_noop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn appended_sessions_are_picked_up_by_the_recurring_discovery_chain() {
+async fn appended_sessions_are_picked_up_by_the_recurring_discovery_tick() {
     let env = Env::with(|c| c.discovery.interval_seconds = 1).await;
     env.clock.set_ms(T0);
     let sys = env.start().await;
@@ -260,8 +258,59 @@ async fn appended_sessions_are_picked_up_by_the_recurring_discovery_chain() {
         T0 + 30_000,
     ); // after the watermark
     env.wait_state("late", "indexed", 30).await;
-    // the chain re-arms itself through Apalis scheduling: a live tick task exists
-    assert!(env.jobs_count("SELECT count(*) FROM Jobs WHERE job_type = 'spool-control' AND idempotency_key LIKE 'tick:discover:%' AND status IN ('Pending','Queued','Running')").await >= 1);
+    wait_until(20, "a live tick task", || async {
+        live_ticks(&env, "tick:discover:").await == 1
+    })
+    .await;
+    sys.shutdown(Duration::from_secs(15)).await;
+}
+
+async fn live_ticks(env: &Env, prefix: &str) -> i64 {
+    env.jobs_count(&format!("SELECT count(*) FROM Jobs WHERE job_type = 'spool-control' AND idempotency_key LIKE '{prefix}%' AND status IN ('Pending','Queued','Running')")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_recurring_ticks_collapse_to_one() {
+    let env = Env::with(|c| c.discovery.interval_seconds = 1).await;
+    let self_rescheduling_tick = r#"{"job":"discover","payload_version":1,"source_ids":[],"selection":{"kind":"auto"},"operation_id":null,"recurring":true}"#;
+    for i in 0..5 {
+        sqlx::query("INSERT INTO Jobs(job, id, job_type, max_attempts, metadata, idempotency_key) VALUES (CAST(?1 AS BLOB), ?2, 'spool-control', 5, '{}', ?3)")
+            .bind(self_rescheduling_tick)
+            .bind(format!("01M8A18HM5W7W9VF6XTBS1VVE{i}"))
+            .bind(format!("tick:discover:1:t_{i}"))
+            .execute(&env.jobs_pool)
+            .await
+            .unwrap();
+    }
+    let sys = env.start().await;
+    wait_until(30, "stored duplicates and a later tick to run", || async {
+        env.jobs_count("SELECT count(*) FROM Jobs WHERE idempotency_key LIKE 'tick:discover:1:%' AND status = 'Done'").await == 5
+            && env.jobs_count("SELECT count(*) FROM Jobs WHERE idempotency_key LIKE 'tick:discover:%' AND idempotency_key NOT LIKE 'tick:discover:1:%' AND status = 'Done'").await >= 1
+    })
+    .await;
+    for _ in 0..30 {
+        assert!(live_ticks(&env, "tick:discover:").await <= 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    sys.shutdown(Duration::from_secs(15)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_recurring_tick_is_rearmed_without_a_restart() {
+    let env = Env::new().await;
+    let sys = env.start().await;
+    let both_armed = || async {
+        live_ticks(&env, "tick:discover:").await == 1
+            && live_ticks(&env, "tick:maintain:").await == 1
+    };
+    wait_until(20, "ticks armed at startup", both_armed).await;
+    let lost = sqlx::query("DELETE FROM Jobs WHERE idempotency_key LIKE 'tick:%'")
+        .execute(&env.jobs_pool)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(lost, 2);
+    wait_until(20, "ticks armed again", both_armed).await;
     sys.shutdown(Duration::from_secs(15)).await;
 }
 
