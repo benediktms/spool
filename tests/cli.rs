@@ -1107,7 +1107,7 @@ fn fake_daemon(home: &Path) -> (Seen, tokio::sync::watch::Sender<bool>) {
                     "truncated":false})),
                     "tool:read_session" => Ok(json!({"echo": args})),
                     "status" => Ok(
-                        json!({"status":"ready","daemon_version":"9.9.9","queue":{"queued":2},"workers":{"ingest":"healthy"}}),
+                        json!({"status":"ready","daemon_version":"9.9.9","queue":{"queued":2},"workers":{"ingest":"healthy"},"warnings":[{"code":"maintenance_overdue","message":"synthetic"}]}),
                     ),
                     "handles_rotate_key" => Ok(json!({"epoch":2})),
                     _ => Err(AppError::new("OPERATION_NOT_FOUND", "no such operation")),
@@ -1527,6 +1527,15 @@ async fn doctor_reports_the_daemon_status_field() {
         .unwrap();
     assert_eq!(daemon["status"], "ok");
     assert_eq!(daemon["detail"], "running 9.9.9, state ready");
+    let jobs = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "jobs")
+        .unwrap();
+    assert_eq!(jobs["status"], "warn");
+    assert_eq!(jobs["code"], "maintenance_overdue");
+    assert_eq!(jobs["detail"], "synthetic");
 }
 
 #[test]

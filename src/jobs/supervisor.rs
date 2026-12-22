@@ -37,6 +37,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 /// A worker that stayed up this long is considered healthy again (failure counter resets).
 const STABLE_AFTER: Duration = Duration::from_secs(30);
 const DEGRADED_AFTER: u32 = 3;
+const HEARTBEAT_STALE: &str = "heartbeat_stale";
 /// Beyond this many consecutive failures restarts slow to one attempt per `SLOW_RESTART`.
 const MAX_FAST_RESTARTS: u32 = 8;
 const SLOW_RESTART: Duration = Duration::from_secs(300);
@@ -62,6 +63,33 @@ pub struct WorkerStatus {
     /// Content-free category of the last failure.
     pub last_error: Option<String>,
     pub last_started_ms: Option<i64>,
+    pub failures_24h: usize,
+    #[serde(skip)]
+    failure_times_ms: Vec<i64>,
+}
+
+impl WorkerStatus {
+    fn record_failure(&mut self, why: &str, consecutive: u32, now_ms: i64) {
+        self.restarts += 1;
+        self.consecutive_failures = consecutive;
+        self.last_error = Some(why.into());
+        self.state = if consecutive >= DEGRADED_AFTER {
+            WorkerState::Degraded
+        } else {
+            WorkerState::Restarting
+        };
+
+        if why != HEARTBEAT_STALE {
+            self.failure_times_ms.push(now_ms);
+        }
+        self.expire_failures(now_ms);
+    }
+
+    fn expire_failures(&mut self, now_ms: i64) {
+        self.failure_times_ms
+            .retain(|at| now_ms - at < catalog::DAY_MS);
+        self.failures_24h = self.failure_times_ms.len();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,6 +123,8 @@ fn new_status(name: &str) -> Status {
         consecutive_failures: 0,
         last_error: None,
         last_started_ms: None,
+        failures_24h: 0,
+        failure_times_ms: Vec::new(),
     }))
 }
 
@@ -305,7 +335,7 @@ fn supervise(
                 consecutive = 0;
             }
             let (why, already_registered) = if heartbeat_stale {
-                ("heartbeat_stale", false)
+                (HEARTBEAT_STALE, false)
             } else {
                 match &res {
                     Ok(Some(Ok(()))) => ("worker_stopped", false),
@@ -331,14 +361,7 @@ fn supervise(
             }
             consecutive += 1;
             update(&status, |s| {
-                s.restarts += 1;
-                s.consecutive_failures = consecutive;
-                s.last_error = Some(why.into());
-                s.state = if consecutive >= DEGRADED_AFTER {
-                    WorkerState::Degraded
-                } else {
-                    WorkerState::Restarting
-                };
+                s.record_failure(why, consecutive, ctx.clock.now_ms())
             });
             tracing::warn!(worker = %status.lock().map(|s| s.name.clone()).unwrap_or_default(), reason = why, consecutive, "worker stopped; restarting");
             let delay = if consecutive > MAX_FAST_RESTARTS {
@@ -369,6 +392,7 @@ pub struct JobSystem {
     ingest_abort: KillSlot,
     control_abort: KillSlot,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    started_ms: i64,
 }
 
 impl JobSystem {
@@ -423,6 +447,7 @@ impl JobSystem {
             ingest_abort: Arc::default(),
             control_abort: Arc::default(),
             tasks: Mutex::new(Vec::new()),
+            started_ms: ctx.clock.now_ms(),
         });
         me.submit_catch_up_discovery().await?;
         let mut tasks = vec![
@@ -481,17 +506,19 @@ impl JobSystem {
         &self.ctx.sub
     }
 
+    pub fn started_ms(&self) -> i64 {
+        self.started_ms
+    }
+
     pub fn health(&self) -> WorkerHealth {
-        let ingest = self
-            .ingest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let control = self
-            .control
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let now = self.ctx.clock.now_ms();
+        let current = |status: &Status| {
+            let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+            s.expire_failures(now);
+            s.clone()
+        };
+        let ingest = current(&self.ingest);
+        let control = current(&self.control);
         let ingestion_degraded = matches!(
             ingest.state,
             WorkerState::Restarting | WorkerState::Degraded
@@ -1022,6 +1049,21 @@ mod tests {
                 .last_started_ms,
             Some(123)
         );
+    }
+
+    #[test]
+    fn failures_24h_ignores_system_sleep_and_expires() {
+        let status = new_status("w");
+        let mut s = status.lock().unwrap();
+        s.record_failure(HEARTBEAT_STALE, 1, 0);
+        assert_eq!((s.restarts, s.failures_24h), (1, 0));
+
+        s.record_failure("worker_error", 1, 0);
+        s.record_failure("worker_error", 2, 1_000);
+        assert_eq!((s.restarts, s.failures_24h), (3, 2));
+
+        s.expire_failures(catalog::DAY_MS);
+        assert_eq!((s.restarts, s.failures_24h), (3, 1));
     }
 
     #[tokio::test]

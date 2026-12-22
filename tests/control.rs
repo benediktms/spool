@@ -474,6 +474,30 @@ async fn provider_blocked_unsupported_storage_and_degraded_states() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_warns_when_maintenance_stops_completing() {
+    const HOUR: i64 = 3_600_000;
+    let r = rig().await;
+    wait_until(20, "first scan finished", || async {
+        r.status().await["status"] == "ready"
+    })
+    .await;
+    r.env.clock.advance_ms(2 * HOUR);
+    assert_eq!(r.status().await["warnings"], json!([]));
+
+    r.env.clock.advance_ms(HOUR);
+    let s = r.status().await;
+    assert_eq!(s["warnings"][0]["code"], "maintenance_overdue", "{s}");
+    assert_eq!(s["status"], "ready");
+
+    let last = json!({ "at_ms": T0 + 3 * HOUR }).to_string();
+    catalog::app_meta_set(&r.env.index, "maintenance.last", &last)
+        .await
+        .unwrap();
+    assert_eq!(r.status().await["warnings"], json!([]));
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_pagination_and_strict_arguments() {
     let r = rig().await;
     for i in 0..25 {

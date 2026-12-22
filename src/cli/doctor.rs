@@ -491,6 +491,14 @@ async fn daemon_check(a: &mut Acc, paths: &Paths, cfg: Option<&Config>) {
                 }
                 _ => a.ok("daemon", detail),
             }
+            for w in v["warnings"].as_array().into_iter().flatten() {
+                a.0.push(Check {
+                    name: "jobs".into(),
+                    status: Status::Warn,
+                    detail: w["message"].as_str().unwrap_or_default().into(),
+                    code: w["code"].as_str().map(String::from),
+                });
+            }
             for key in ["queue", "workers", "worker_health"] {
                 if let Some(q) = v.get(key) {
                     a.ok("queue", format!("{key}: {q}"));
